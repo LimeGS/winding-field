@@ -12,9 +12,12 @@ in [README.md](README.md).
 | B3-R and B4 | Energy-gap certificate checks joint optimality of weighted Huber with shared free centers and the squared lower hinge. | Production witness generation and nodewise robust error bounds. |
 | B5 | Bound on error for declared admissible rays admitting a finite minimizing witness. The same check identifies unreachable nodes. Public arrival runner can require the certificate. | Independent reconstruction of the full ray set from production geometry and certification of cyclic optima without a finite ranked witness. |
 | Standalone legacy | Signed index equations and lower-median gauge checked on its persisted values. | Full dataset validation. The legacy publisher checks its outputs when the dataset pins its certificate plan. |
-| Monolithic and tiled pilot | Shared independent specification checks produced NPY values after saving and assembly. The same tool accepts a published CLI merge directory after checking its pinned checkpoint and geometry. | The external CLI does not invoke the checker by default. |
-| Persisted Schwarz | Checkpoint manifest and each chunk read under a writer lease, canonical numeric snapshot decoded by chunk on disk, and the full field checked on small inputs. Independent exact affine objectives can use a disk-indexed row stream and separate owner proofs. | Bounded-resource proofs for consensus, approximate-error and nonlinear objectives. Full-size reference datasets and GPU-host measurements. |
+| Monolithic and tiled pilot | An independently supplied specification checks produced NPY values after saving and assembly. The same tool accepts a complete published CLI merge directory after checking its pinned checkpoint and geometry. | The external CLI requires a separate certification invocation. |
+| Persisted Schwarz | Checkpoint manifest and chunks checked under a writer lease. The decoder stages a canonical NPY one chunk at a time. Exact independent quadratic rows can use a disk-indexed row stream and proofs per owner. | Whole-volume proof models still apply to consensus, approximate-error and nonlinear checks. Full-size proof costs and measurements on production GPUs remain open. |
 
-A published package contains the exact numerical payload, request, proof and
-receipt. The coherence runner and standalone publishers automatically check their outputs when the dataset pins the corresponding plan.
-Existing runner `converged` flags describe their original solver criteria.
+A certificate ZIP contains the exact numerical payload, specification, request,
+proof or owner inventory and proofs, and receipt. Evidence referenced by hash
+remains external. The coherence runner and supported standalone publishers
+check their outputs when the dataset pins the corresponding plan. A runner's
+`converged` status describes its solver criterion. Consult the independent
+certificate receipt for the property proved about the saved field.

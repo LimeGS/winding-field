@@ -56,7 +56,10 @@ The end-to-end precision benchmark compares the production runner against an ind
 
 ## Run from the repository root
 
-Install the core test dependencies for this checkout (Python 3.11 or 3.12) and make `lake` available through Elan. The toolchain version is pinned in [lean-toolchain](lean-toolchain). The proof project uses Lean's standard library.
+Install the core test dependencies for this checkout (Python 3.11 or 3.12)
+and make `lake` available through [Elan](https://github.com/leanprover/elan).
+Elan selects Lean 4.19.0 from [lean-toolchain](lean-toolchain). The proof
+project uses Lean's standard library.
 
 ```sh
 python -m pip install -e '.[test]'
@@ -64,6 +67,11 @@ python -m pip install -e '.[test]'
 python lean-verification/scripts/check_axioms.py
 python -m pytest -q lean-verification/bridge tests/test_fibre_selection.py tests/test_schwarz_restart_contract.py
 ```
+
+This is the local proof and bridge check. The required
+[GitHub Actions workflow](../.github/workflows/lean-pilot.yml) also checks
+exterior residuals, compares CPU precision against the reference, and runs
+the verifier from both installed distribution formats outside the checkout.
 
 The audit checks the transitive dependencies of every declared theorem against the list of permitted Lean foundations. For the raw Galerkin matrix, each JSONL input line to `lean-verification/.lake/build/bin/galerkin_bridge` supplies `blocks` and `crops` (lists of fine-node ids), `free` (a Boolean mask), `weights`, `rows` (one coefficient vector per weight), and `prolongation` (one vector per fine node). Its output contains the integer matrices `global` and `assembled`.
 
@@ -139,13 +147,14 @@ The trusted request must come from the consumer or an independently frozen
 test. Use `--request-sha256` when the expected request digest is available
 separately.
 
-The field argument accepts an NPY or a BlockStore directory for this mode.
-The latter requires the core Python dependencies. The checker holds the
-writer lease during decoding, requires every owned chunk, and records the
-checkpoint manifest digest. Its field digest identifies the canonical NPY
-encoding of the decoded snapshot. This path decodes one chunk at a time into a temporary, memory-mapped
-NPY and uses the core codec as a trusted reader. Proof generation and the
-Lean checker still construct a whole-volume model.
+With a versioned request, the field argument accepts an NPY or a BlockStore
+directory. For a checkpoint the checker holds the writer lease during
+decoding, requires every owned chunk, and records the checkpoint manifest
+digest. Its field digest identifies the canonical NPY encoding of the decoded
+snapshot. The core codec is a trusted reader and decodes one chunk at a time
+into a temporary, memory-mapped NPY. The nodewise error check still builds a
+whole-volume proof model. Exact independent quadratic rows can use the
+[owner mode](#owner-proofs-and-configured-publication).
 
 Quadratic observations can include a nonnegative integer `group`. The
 checker expands each complete group's weighted variance into rational pair
@@ -193,13 +202,11 @@ accounting for offsets. Cyclic minimizers without a finite ranked witness
 can leave the check inconclusive. Ray construction from raw directors,
 masks and CT is outside this certificate.
 
-The coherence runner optionally accepts `--certificate-plan plans.json
---certificate-output seals`. The plan maps paths within its output directory
-to objects containing `spec`, `request`, `request_sha256` and optional
-`optimum`. Input paths are relative to the plan. Bundles go to a new
-directory outside the numerical outputs. The runner exits unsuccessfully if
-any requested check fails and records outcomes in `CERTIFICATION.json`.
-Coverage is limited to the explicitly requested paths.
+The coherence runner accepts an explicit
+`--certificate-plan plans.json --certificate-output seals` pair. See
+[configured publication](#owner-proofs-and-configured-publication) for the plan
+format, which fields are required when the dataset pins the plan, and where
+the runner publishes the receipts.
 
 A `legacy_max_error_turns` request uses the same units and tolerance schema
 as `max_error_turns` and requires a nodal `grid` specification. The independent
@@ -250,7 +257,10 @@ For independently declared affine rows, use `--block-nodes N` with an
 `exact_minimum` request. The checker covers consecutive flat ZYX owners and
 indexes rows on disk. Each proof folds exterior values from the same frozen
 field into the local target. A `rows_file` object with `path` and `sha256`
-streams NDJSON observation rows and enables owner mode (64 nodes by default).
+streams NDJSON observation rows. It enables owner mode, which defaults to
+64 nodes per owner. An `exact_minimum` request on more than 64 nodes also
+selects owner mode automatically when the rows are independent and no single
+`--proof` file is requested.
 Published ZIPs include the proof for every owner and the owner inventory.
 The Lean composition theorem applies when the restrictions preserve the
 global normal entry at every owned node. The index and restriction generator
@@ -260,26 +270,50 @@ rows may still produce a large local proof.
 
 Datasets can pin a certificate plan by declaring its path and SHA-256 in
 `artifacts.certificate_plan`. The coherence runner then verifies its
-published fields without additional flags. The analogous standalone keys
-are `legacy_certificate_plan`, `whole_certificate_plan`,
-`sealed_certificate_plan` and `pilot_certificate_plan`. A configured plan
-must include every required result for that runner and a failure blocks its
-success return. Outputs from a dataset without a plan remain numerical
-candidates. Raw solver APIs and the external CLI continue to require an
-independent request when obtaining a certificate.
+published fields without additional flags. The analogous standalone keys are
+`legacy_certificate_plan`, `whole_certificate_plan`, `sealed_certificate_plan`
+and `pilot_certificate_plan`. A configured plan must include every required
+result for that runner. An explicit plan on the coherence runner overrides
+the configured plan and can cover selected paths.
+
+Each entry is keyed by a relative path within the numerical output directory
+and contains `spec`, `request`, `request_sha256` and optionally either
+`optimum` or `block_nodes`. Input paths resolve relative to the plan. For
+the dataset-configured coherence runner, successful ZIPs and
+`CERTIFICATION.json` go to a new sibling directory named
+`<output>.certificates`. An explicit plan must name a new directory outside the
+numerical outputs. A failed field check blocks a successful run and can leave
+the numerical output and its diagnostics on disk. The raw solver APIs and
+external CLI produce numerical candidates that can be checked separately.
 
 ## Installed verifier
 
-The wheel and source distribution include the Lean project and Python
-checker. Install the numerical core with pip and make Elan's `lake`
-available on PATH. The pinned toolchain is in `lean-toolchain`; Elan may
-need to download it on first use.
+Distributions built from [PR #37](https://github.com/LimeGS/winding-field/pull/37)
+or a later revision containing it include the Lean project and Python checker.
+The published [`v2.0.0b1` release](https://github.com/LimeGS/winding-field/releases/tag/v2.0.0b1)
+predates this feature. From a checkout that includes it, build both formats
+with `python -m build` (the `dev` extra provides `build`). In a fresh Python
+3.11 or 3.12 environment, install the resulting `.whl` or `.tar.gz` by path.
+
+To install directly from the GitHub merge commit in that environment, run:
+
+```sh
+python -m pip install "git+https://github.com/LimeGS/winding-field.git@d4185a1ed18fa47242e1d2af0a11dd45909983e2"
+```
+
+Make Elan's `lake` available on PATH. It may download Lean 4.19.0 on first
+use. Run this from a directory outside the checkout with your spec, field
+and request files:
 
 ```sh
 python -m field_certification problem.json field.npy --request request.json
 ```
 
-An installed verifier compiles its Lean sources in a writable temporary
-workspace. A runner using a configured certificate plan shares that build
-across all fields in the plan. The checkout workflow above can reuse a
-local Lake build.
+Exit 0 means the requested property passed. Read `certified` and the digests
+in the JSON receipt. To publish a ZIP add `--request-sha256` with the digest
+from the independently trusted request and `--publish result.zip`.
+
+Each installed invocation builds the shipped Lean sources in a writable
+temporary directory. A runner with a certificate plan shares one build across
+the fields in the plan. An editable checkout can reuse the local Lake build.
+Elan and Lean are needed when verifying fields or running the proofs.

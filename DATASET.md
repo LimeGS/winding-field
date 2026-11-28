@@ -121,9 +121,10 @@ foreground prior rather than assuming every nonzero soft score is paper.
 
 ## Anchors and reusable caches
 
-The generic global runner defaults to a **numerical node-zero gauge** when no
-physical anchors are declared. It does not infer that black pixels on a crop
-boundary are outside the roll.
+The generic solver uses a **numerical node-zero gauge** only when the prescribed
+values and positive-weight observations leave the constant field level
+undetermined. An absolute observation can determine that level. Exterior
+classification requires a supplied cache or declared exterior faces.
 
 If justified, `context.exterior_faces` lists selected grid faces (`x_min`,
 `x_max`, `y_min`, `y_max`, `z_min`, `z_max`) and `context.exterior_authority`
@@ -208,8 +209,25 @@ Other entry points retain their specialized operation arguments:
 - `src/sealed_predict.py predict --config ...`: sealing workflow, also requiring
   the chosen geometry manifest and development receipts.
 
-Historical `paris_*` module filenames remain for import familiarity; they no
-longer select a scan. The core `field_solver.solve_field` array API is unchanged.
+Historical `paris_*` module filenames remain for import familiarity. Select
+the scan and coordinate system through the dataset.
+
+## Certifying saved results
+
+Set `artifacts.certificate_plan` to an object with the plan's `path` and
+`sha256` to require certification of all selected `tools/run_coherence.py`
+field outputs. The plan maps paths relative to the run directory (such as
+`B2.npy`) to independent specifications and hash-pinned requests. Successful
+certificates and the `CERTIFICATION.json` summary are written to a sibling
+directory with the suffix `.certificates`. Rejected fields can remain on disk
+for diagnosis and the runner returns failure.
+
+The standalone keys are `whole_certificate_plan` for the whole reference,
+`pilot_certificate_plan` for the continuous tile pilot, `legacy_certificate_plan`
+for the legacy publisher and `sealed_certificate_plan` for sealed prediction.
+Without a configured or explicitly supplied plan, outputs carry their numerical
+solver status. Use [the verification guide](lean-verification/README.md#owner-proofs-and-configured-publication)
+for plan entries, supported certificates and the required Lean toolchain.
 
 ## Evaluation and surfaces
 

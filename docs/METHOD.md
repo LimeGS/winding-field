@@ -88,3 +88,19 @@ the last place at a large absolute field value, or arithmetic uncertainty can
 be wider than the requested budget. A conservative geometric bound may also
 require extra iterations. Observation, calibration and model errors need
 separate checks against physical evidence.
+
+## Certificates on persisted outputs
+
+The optional solver error bound above concerns the solver's declared inputs and
+its delivered field. For an independent check, the Lean verifier checks saved
+values against a separate, hash-bound mathematical specification. Depending on
+the objective and request, it can establish exact optimality, a bound on
+excess energy, or an error bound relative to the declared solution. Exact
+arithmetic represents the values actually decoded from storage, including
+their rounding. The [certificate coverage table](../lean-verification/COVERAGE.md)
+lists the supported cases and premises.
+
+CT registration, prediction quality, fibre selection and calibration can change
+the objective itself. Use independent traces or annotated surfaces with the
+[frozen-case evaluator](../benchmarks/winding/README.md) to assess physical
+correspondence.

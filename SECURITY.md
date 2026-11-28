@@ -16,7 +16,8 @@ real scroll data.
 This is research code with no network service, no authentication and no
 user accounts. The realistic security surface is:
 
-- **Data handling**: the code fetches public Vesuvius datasets at runtime.
+- **Data handling**: the code can read caller-declared local inputs and remote
+  Zarr arrays at runtime.
   The contribution policy excludes new scan data, labels, coordinates, AFV
   files and weights; a redistribution exception requires explicit review of
   the applicable terms (see [`DATA.md`](DATA.md)).

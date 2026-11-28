@@ -195,6 +195,16 @@ python benchmarks/winding/compare_schwarz_tiles.py --prepared "$PREPARED" --outp
 python benchmarks/winding/schwarz_trace_holdout.py --prepared "$PREPARED" --output holdout-results --count 6 --seed 17
 ```
 
+The route report's numerical gate requires coverage of at least 99% of
+expected nodes, a phase-aligned p95 absolute error of at most 0.01 turns,
+and a relative global free-node residual of at most 0.01. Its residual
+calculation requires a fully stored field. The report includes the raw field
+error and the residual after enforcing the reference anchor without a global
+shift. Local solves and an acceptable tile seam can leave the merged field
+far from the global equations. These gates describe this comparison driver.
+For exact claims about a saved field, use an
+[independent certificate](../../lean-verification/README.md#certify-a-saved-field-against-independent-observations).
+
 The surface reference must use the same world frame and CT metadata checksum as the prepared data. Set its signed wrap levels and phase anchor independently of the two predictions. Each sample records a physical XYZ position, unit normal and measured half-gap. The summary retains uncovered samples in the all-sample coverage and half-gap rates. Automatically traced curves evaluate consistency with a predictor that also informed the solve. A physical sheet-identity result requires independent annotations.
 
 For the Paris4 CT case, [paris4_trace_case.py](paris4_trace_case.py) prepares the acquired CT crop, freezes the independent trace selection in its native frame, and scores the same supported level crossings across all configurations. Each command accepts a new output path.

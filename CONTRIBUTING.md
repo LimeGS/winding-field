@@ -17,6 +17,10 @@ Tests must stay CPU-only, synthetic and independent of live services. Install
 `".[all,dev]"` instead when also working with Zarr data. Surface and plotting
 tools are maintained in [winding-field-cli](https://github.com/LimeGS/winding-field-cli).
 
+For changes to mathematical contracts, the checker or its packaging, follow
+the [Lean verification guide](lean-verification/README.md#run-from-the-repository-root).
+The `proofs-and-bridges` check is required for merges into `main`.
+
 ## What a change should ship with
 
 - **A test for non-trivial logic** (a branch, a loop, a parser, anything
@@ -70,6 +74,11 @@ The default build creates an sdist and builds a wheel from it. CI exercises the
 synthetic example with `python -I` after installing each artifact, preventing
 checkout imports from masking missing files. Run that example when verifying
 a local installation too.
+
+The Lean job separately installs each artifact and runs
+[`smoke_installed_certification.py`](tools/smoke_installed_certification.py)
+from outside the checkout with Elan on PATH. The check requires acceptance of
+a known minimizer and rejection of a perturbed saved field.
 
 The version in `pyproject.toml` identifies the installable library; scientific
 results also require a commit and the relevant evidence hashes. Breaking API

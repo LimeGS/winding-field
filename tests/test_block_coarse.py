@@ -353,15 +353,15 @@ def test_divergence_guard_stops_a_rising_residual(tmp_path, monkeypatch):
     base = problem(tmp_path)
     count = len(blocks(base["shape"], 8))
     calls = [0]
-    original = block_solver.block_residual
+    original = block_solver._current_residual
 
     def rising(*args):  # residual norms that grow 1.5x per sweep from the third sweep on
-        r, r0 = original(*args)
+        r = original(*args)
         sweep = calls[0] // count
         calls[0] += 1
-        return r * (1.5 ** max(sweep - 1, 0) * 1e3 if sweep >= 2 else 1.0), r0
+        return r * (1.5 ** max(sweep - 1, 0) * 1e3 if sweep >= 2 else 1.0)
 
-    monkeypatch.setattr(block_solver, "block_residual", rising)
+    monkeypatch.setattr(block_solver, "_current_residual", rising)
     with pytest.raises(RuntimeError, match="coarse Schwarz diverging: relative residual rose 2 sweeps"):
         run(tmp_path / "two", base, 8, halo=2, sweeps=8, coarse_factor=4, coarse_workers=1, local_step=False)
     meta = field(tmp_path / "two")[1]
@@ -374,15 +374,15 @@ def test_divergence_guard_can_be_disabled(tmp_path, monkeypatch):
     base = problem(tmp_path)
     count = len(blocks(base["shape"], 8))
     calls = [0]
-    original = block_solver.block_residual
+    original = block_solver._current_residual
 
     def rising(*args):
-        r, r0 = original(*args)
+        r = original(*args)
         sweep = calls[0] // count
         calls[0] += 1
-        return r * (1e3 * 1.5**sweep), r0
+        return r * (1e3 * 1.5**sweep)
 
-    monkeypatch.setattr(block_solver, "block_residual", rising)
+    monkeypatch.setattr(block_solver, "_current_residual", rising)
     result = run(
         tmp_path / "two", base, 8, halo=2, sweeps=4, coarse_factor=4, coarse_workers=1, coarse_divergence_sweeps=0
     )
@@ -444,15 +444,15 @@ def test_auto_local_step_turns_on_after_the_coarse_residual_rises(tmp_path, monk
     base = problem(tmp_path)
     count = len(blocks(base["shape"], 8))
     calls = [0]
-    original = block_solver.block_residual
+    original = block_solver._current_residual
 
     def rising(*args):  # coarse residual norms that grow from the third sweep on
-        r, r0 = original(*args)
+        r = original(*args)
         if any(frame.function == "energy_step" for frame in inspect.stack()[1:4]):
-            return r, r0
+            return r
         sweep = calls[0] // count
         calls[0] += 1
-        return r * (1e3 * 1.5**sweep if sweep >= 2 else 1.0), r0
+        return r * (1e3 * 1.5**sweep if sweep >= 2 else 1.0)
 
     falling = run(tmp_path / "falling", base, 8, halo=2, sweeps=3, coarse_factor=4, coarse_workers=1)
     plain = run(tmp_path / "plain", base, 8, halo=2, sweeps=3, coarse_factor=4, coarse_workers=1, local_step=False)
@@ -460,7 +460,7 @@ def test_auto_local_step_turns_on_after_the_coarse_residual_rises(tmp_path, monk
     np.testing.assert_array_equal(field(tmp_path / "falling")[0], field(tmp_path / "plain")[0])
     done = field(tmp_path / "falling")[1]["progress"]["completed_sweeps"]
     assert [s["local_step_active"] for s in done] == [False, False, False]
-    monkeypatch.setattr(block_solver, "block_residual", rising)
+    monkeypatch.setattr(block_solver, "_current_residual", rising)
     run(tmp_path / "rising", base, 8, halo=2, sweeps=4, coarse_factor=4, coarse_workers=1, coarse_divergence_sweeps=0)
     done = field(tmp_path / "rising")[1]["progress"]["completed_sweeps"]
     assert [s["local_step_active"] for s in done] == [False, False, True, True]

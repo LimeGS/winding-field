@@ -44,6 +44,13 @@ def _owned(array: NDArray[Any]) -> NDArray[Any]:
     return np.frombuffer(array.tobytes(), dtype=array.dtype).reshape(array.shape)
 
 
+def _plan_store(read_nodes):
+    if getattr(read_nodes, "__func__", None) is BlockStore.nodes:
+        return read_nodes.__self__
+    # A solver reader can opt in to read_nodes(flat, plan=...) while applying its own field values.
+    return getattr(read_nodes, "_plan_store", None)
+
+
 class _Template:
     def __init__(self, matrix, weights, targets, groups, outside_nodes, outside_coeff, outside_slots, width):
         self.columns, inverse = np.unique(matrix.indices, return_inverse=True)
@@ -79,16 +86,16 @@ class _Template:
     def restrict(self, read_nodes):
         terms = np.zeros((self.matrix.shape[0], self.width), np.float64)
         if self.nodes.size:
-            store = getattr(read_nodes, "__self__", None)
-            if (
-                self.gather_plan is not None
-                and getattr(read_nodes, "__func__", None) is BlockStore.nodes
-                and store.shape == self.gather_plan.shape
-                and store.chunk == self.gather_plan.chunk
-            ):
-                values = _real(store.read_nodes_plan(self.gather_plan))
+            plan = self.gather_plan
+            store = _plan_store(read_nodes)
+            if plan is not None and store is not None and (store.shape, store.chunk) == (plan.shape, plan.chunk):
+                if getattr(read_nodes, "__func__", None) is BlockStore.nodes:
+                    values = store.read_nodes_plan(plan)
+                else:
+                    values = read_nodes(self.nodes, plan=plan)
             else:
-                values = _real(read_nodes(self.nodes))
+                values = read_nodes(self.nodes)
+            values = _real(values)
             if values.shape != self.nodes.shape:
                 raise ValueError("exterior node reader returned a different shape")
             terms.ravel()[self.slots] = values * self.coeff
@@ -413,8 +420,9 @@ class StencilConstraints:
                 return template
             self.stats["misses"] += 1
         template = self._build(low, high)
-        if template is not None and template.nodes.size and getattr(read_nodes, "__func__", None) is BlockStore.nodes:
-            template.gather_plan = getattr(read_nodes, "__self__").prepare_nodes(template.nodes)
+        store = _plan_store(read_nodes)
+        if template is not None and template.nodes.size and store is not None:
+            template.gather_plan = store.prepare_nodes(template.nodes)
             template.nbytes += template.gather_plan.nbytes
         with self._lock:
             if key in self._entries:  # Another thread built the same box meanwhile.

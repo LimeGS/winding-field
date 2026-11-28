@@ -23,7 +23,8 @@ import torch
 from numpy.typing import ArrayLike
 
 from constraint_templates import StencilConstraints
-from field_block_coarse import CoarseSpace, block_residual
+from field_block_coarse import CoarseSpace, _current_residual
+from field_block_coarse import block_residual as block_residual
 from field_constraints import QuadraticConstraints
 from field_prefetch import ObservationPrefetch
 from field_runtime import ResourceUnavailable, check_resources
@@ -277,7 +278,9 @@ def solve_blocks(
     computes each block's residual and restriction on ``coarse_workers`` threads (default
     three quarters of the CPUs, at most 8); parts are added in block order, so the coarse
     right-hand side has the same bytes for any worker count. An execution choice, not part of
-    the identity.
+    the identity. The relative residual uses the fine-grid residual norm at zero free values
+    and exact prescribed values as its fixed denominator. The first residual pass computes
+    this norm on owned nodes and saves it for later sweeps and resumes.
 
     Three safeguards keep the coarse correction from feeding a divergence (PHerc0175A, 34.56 um,
     November 2026: the relative residual fell to 6.8 by sweep 5, then rose 1.35x and 1.49x per
@@ -490,6 +493,12 @@ def solve_blocks(
             # A crop solved with a halo but committed on its core alone is not an energy step.
             **({"local_step": "energy" if local_step is True else "auto"} if local_step and halo > 1 else {}),
         )
+        # Old checkpoints can contain local updates and coarse corrections made with
+        # stored values at exterior anchors, or residual ratios with moving denominators.
+        if constraints is not None and (
+            np.any(ordered.max(axis=0) * chunk > halo) or np.any((ordered.min(axis=0) + 1) * chunk + halo < shape)
+        ):
+            problem["exterior_constraints_revision"] = 2
         json.dumps(problem, allow_nan=False)
         if colours:
             colour = (ordered[:, 0] % 2) * 4 + (ordered[:, 1] % 2) * 2 + ordered[:, 2] % 2
@@ -664,28 +673,27 @@ def solve_blocks(
 
             def global_fixed(lo, hi, crop_shape):
                 """Exact global fixed values of a crop (NaN where free), as the block solve uses them."""
-                values = np.full(crop_shape, np.nan)
                 if fixed is None:
+                    values = np.full(crop_shape, np.nan)
                     if not lo.any():
                         values[0, 0, 0] = 0.0
                     return values
                 declared = np.asarray(fixed(lo, hi))
                 if declared.shape != crop_shape or declared.dtype.kind not in "iuf" or np.isinf(declared).any():
                     raise ValueError("invalid fixed-value observation")
-                declared = declared.astype(np.float64)
+                declared = np.array(declared, dtype=np.float64, order="C", copy=True)
                 label = "fixed:" + ",".join(map(str, (*lo, *hi)))
-                _record_sources(seen, {label: hashlib.sha256(declared.tobytes()).hexdigest()})
-                valid = np.isfinite(declared)
-                values[valid] = declared[valid]
-                return values
+                _record_sources(seen, {label: hashlib.sha256(declared).hexdigest()})
+                return declared
 
-            def local_rows(lo, hi):
+            def local_rows(lo, hi, reader=None):
+                reader = physical_nodes if reader is None else reader
                 if constraints is None:
                     rows = None
                 elif isinstance(constraints, StencilConstraints):
-                    rows = constraints.restrict(lo, hi, store.nodes)
+                    rows = constraints.restrict(lo, hi, reader)
                 else:
-                    rows = constraints(lo, hi, store.nodes)
+                    rows = constraints(lo, hi, reader)
                 if rows is not None and not isinstance(rows, QuadraticConstraints):
                     raise ValueError("constraint provider must return local QuadraticConstraints")
                 return rows
@@ -706,34 +714,67 @@ def solve_blocks(
                 row, node, coeff = (np.asarray(a) for a in terms)
                 return row, node, exterior_free(node), coeff
 
-            fixed_chunks: dict[tuple[int, ...], np.ndarray] = {}
+            fixed_chunks: dict[tuple[int, ...], tuple[np.ndarray | None, np.ndarray, int]] = {}
+            fixed_chunk_bytes = 0
+            fixed_chunk_budget = 64 << 20
+
+            def fixed_chunk(key):
+                """Retain immutable declarations only, densely or as sparse flat indices/values."""
+                nonlocal fixed_chunk_bytes
+                if key in fixed_chunks:
+                    return fixed_chunks[key]
+                lo = np.asarray(key) * chunk
+                hi = np.minimum(lo + chunk, shape)
+                declared = global_fixed(lo, hi, tuple(hi - lo)).ravel()
+                finite = np.isfinite(declared)
+                if 2 * np.count_nonzero(finite) < declared.size:
+                    indices = np.flatnonzero(finite)
+                    values = declared[indices]
+                else:
+                    indices, values = None, declared
+                # Include container/array overhead, even for an all-free chunk.
+                size = 512 + values.nbytes + (0 if indices is None else indices.nbytes)
+                entry = indices, values, size
+                if size <= fixed_chunk_budget:
+                    while fixed_chunk_bytes + size > fixed_chunk_budget or len(fixed_chunks) >= 64:
+                        fixed_chunk_bytes -= fixed_chunks.pop(next(iter(fixed_chunks)))[2]
+                    fixed_chunks[key] = entry
+                    fixed_chunk_bytes += size
+                return entry
+
+            def exterior_fixed(plan):
+                """Gather prescribed values into request order, leaving NaNs for free nodes."""
+                declared = np.full(plan.result_shape, np.nan)
+                for key, a, b in zip(plan.keys, plan.starts[:-1], plan.starts[1:]):
+                    indices, values, _ = fixed_chunk(key)
+                    order, local = plan.order[a:b], plan.local[a:b]
+                    if indices is None:
+                        declared.flat[order] = values[local]
+                    elif indices.size:
+                        pos = np.minimum(np.searchsorted(indices, local), len(indices) - 1)
+                        match = indices[pos] == local
+                        declared.flat[order[match]] = values[pos[match]]
+                return declared
 
             def exterior_free(node):
-                """Which exterior nodes are free: the zero gauge without a provider, else asked per chunk.
-
-                Counting fixed exterior nodes as free (the behaviour before revision 2) adds coarse
-                couplings that no free row returns, so the assembled operator is not symmetric."""
-                node = np.asarray(node, np.int64)
                 if fixed is None:
-                    return node != 0
-                zyx = np.stack(np.unravel_index(node, shape), 1)
-                keys = zyx // chunk
-                free = np.ones(len(node), bool)
-                for key in np.unique(keys, axis=0):
-                    k = tuple(int(v) for v in key)
-                    if k not in fixed_chunks:
-                        if len(fixed_chunks) >= 64:
-                            fixed_chunks.pop(next(iter(fixed_chunks)))
-                        lo = np.asarray(k) * chunk
-                        hi = np.minimum(lo + chunk, shape)
-                        declared = np.asarray(fixed(lo, hi), np.float64)
-                        if declared.shape != tuple(int(v) for v in hi - lo):
-                            raise ValueError("invalid fixed-value observation")
-                        fixed_chunks[k] = np.isfinite(declared)
-                    sel = np.all(keys == key, axis=1)
-                    local = zyx[sel] - np.asarray(k) * chunk
-                    free[sel] = ~fixed_chunks[k][tuple(local.T)]
-                return free
+                    return np.asarray(node) != 0
+                return np.isnan(exterior_fixed(store.prepare_nodes(node)))
+
+            def reference_nodes(flat, *, plan=None):
+                """The reference field is prescribed at anchors and zero at free nodes."""
+                if fixed is None:
+                    if plan is None and type(constraints) is not StencilConstraints:
+                        store.prepare_nodes(flat)  # Validate indices provided by an arbitrary callback.
+                    return np.zeros(np.shape(flat), np.float64)
+                if plan is None:
+                    plan = store.prepare_nodes(flat)
+                values = exterior_fixed(plan)
+                values[np.isnan(values)] = 0.0
+                return values
+
+            if isinstance(constraints, StencilConstraints) and constraints.max_cache_bytes:
+                setattr(reference_nodes, "_plan_store", store)
 
             space = None
             coarse_status: dict[str, Any] = {}
@@ -748,13 +789,12 @@ def solve_blocks(
             visit = np.full(grid_shape, -1, np.int64)
             visit[tuple(ordered.T)] = batch  # The block, or its colour batch.
 
-            def pending_correction(lo, hi, block):
+            def pending_correction(lo, hi, block, declared):
                 """``P e`` on the crop nodes whose chunk this sweep has not committed yet (else 0).
 
                 ``block`` is the visit index of the reading block: its position, or its colour batch.
                 """
                 out = np.zeros(tuple(map(int, hi - lo)))
-                declared = global_fixed(lo, hi, out.shape)
                 pending = False
                 for key in itertools.product(*(range(a // chunk, (b - 1) // chunk + 1) for a, b in zip(lo, hi))):
                     if visit[key] < block:
@@ -765,24 +805,39 @@ def solve_blocks(
                     pending = True
                 if pending:
                     out *= space.prolong_box(lo, hi, correction)
-                    out[np.isfinite(declared)] = 0.0
+                    if declared is not None:
+                        out[np.isfinite(declared)] = 0.0
+                    elif not lo.any():
+                        out[0, 0, 0] = 0.0
                 return out
 
-            def corrected_nodes(block, nodes=None):
-                """A node reader that adds the pending correction outside committed chunks."""
-                nodes = store.nodes if nodes is None else nodes
+            def exterior_reader(stamp=None, *, locked=False):
+                """Read the physical field, applying the pending correction only to free nodes."""
 
-                def read(flat):
-                    flat = np.asarray(flat, np.int64)
-                    values = np.array(nodes(flat), dtype=np.float64)
-                    zyx = np.stack(np.unravel_index(flat.ravel(), shape), 1)
-                    late = visit[tuple((zyx // chunk).T)] >= block
-                    if late.any():
-                        free = zyx[late].any(1) if fixed is None else np.ones(int(late.sum()), bool)
-                        values.reshape(-1)[late] += space.rows(zyx[late], free) @ correction
+                def read(flat, *, plan=None):
+                    with store_lock if locked else contextlib.nullcontext():
+                        if plan is None:
+                            plan = store.prepare_nodes(flat)
+                        values = store.read_nodes_plan(plan)
+                    flat = np.asarray(flat, np.intp)
+                    if fixed is None:
+                        anchored = flat == 0
+                        values[anchored] = 0.0
+                    else:
+                        declared = exterior_fixed(plan)
+                        anchored = np.isfinite(declared)
+                        np.copyto(values, declared, where=anchored)
+                    if stamp is not None:
+                        zyx = np.column_stack(np.unravel_index(flat.ravel(), shape))
+                        late = (visit[tuple((zyx // chunk).T)] >= stamp) & ~anchored.ravel()
+                        if late.any():
+                            values.ravel()[late] += space.rows(zyx[late]) @ correction
                     return values
 
+                read._plan_store = store
                 return read
+
+            physical_nodes = exterior_reader()
 
             def coarse_phase(sweep):
                 """Prepare the coarse correction of ``sweep``; a returned status ends the run.
@@ -793,9 +848,21 @@ def solve_blocks(
                 """
                 nonlocal space, progress, correction
                 state = progress.get("coarse")
+                recorded = progress.get("coarse_operator")
+                reference_norm = None
+                if recorded is not None:
+                    if not isinstance(recorded, dict):
+                        raise ValueError("invalid persisted coarse operator")
+                    if "reference_residual_norm" in recorded:
+                        reference_norm = recorded["reference_residual_norm"]
+                        if (
+                            type(reference_norm) not in (int, float)
+                            or not math.isfinite(reference_norm)
+                            or reference_norm < 0
+                        ):
+                            raise ValueError("invalid persisted coarse reference residual norm")
                 if space is None:
                     space = CoarseSpace(shape, coarse_factor)
-                    recorded = progress.get("coarse_operator")
                     if recorded is not None:
                         if not operator_path.is_file() or file_sha(operator_path) != recorded.get("sha256"):
                             raise ValueError("coarse operator file differs from the checkpoint")
@@ -809,17 +876,36 @@ def solve_blocks(
                     return None
                 phase_started = time.perf_counter()
                 assemble = not space.assembled
+                need_reference = reference_norm is None
+                # Before the first commit the free field is zero, so its residual already is the reference.
+                cold_reference = need_reference and sweep == 1 and first_block == 0 and not manifest["chunks"]
                 rhs = np.zeros(space.size)
                 norm_sq = norm0_sq = 0.0
 
-                def residual_part(lo, hi, low, high, target, weights, declared, mask, rows):
+                def coarse_rows(lo, hi, reader):
+                    rows = local_rows(lo, hi, reader)
+                    if rows is not None and type(constraints) is not StencilConstraints:
+                        # A callable may reuse one target buffer on its next restriction or block.
+                        rows = rows.with_targets(rows.targets)
+                    return rows
+
+                def residual_part(lo, hi, low, high, target, weights, declared, mask, rows, reference_rows):
                     """Owned-core residual norms and ``P^T r`` of one block; pure, thread-safe."""
-                    values = np.where(mask, declared, store.read(lo, hi))
-                    r, r0 = block_residual(target, weights, spacing, rows, values, mask, device)
+                    values = np.where(mask, declared, 0.0 if cold_reference else store.read(lo, hi))
+                    r = _current_residual(target, weights, spacing, rows, values, mask, device)
                     owned = tuple(slice(int(a), int(b)) for a, b in zip(low - lo, high - lo))
-                    r_core, r0_core = r[owned], r0[owned]
+                    r_core = r[owned]
+                    squared = float(np.sum(r_core * r_core))
+                    reference_squared = 0.0
+                    if cold_reference:
+                        reference_squared = squared
+                    elif need_reference:
+                        # Upgrade an older checkpoint in the current pass, even if free nodes have changed.
+                        anchored = np.where(mask, declared, 0.0)
+                        r0 = _current_residual(target, weights, spacing, reference_rows, anchored, mask, device)
+                        reference_squared = float(np.sum(r0[owned] * r0[owned]))
                     window, part = space.restrict_box_part(low, high, r_core, ~mask[owned])
-                    return float(np.sum(r_core * r_core)), float(np.sum(r0_core * r0_core)), window, part
+                    return squared, reference_squared, window, part
 
                 def reduce(item):
                     """Add one block's part in block order; assemble its operator rows if needed."""
@@ -851,12 +937,15 @@ def solve_blocks(
                         target, weights = _numpy(target), _numpy(weights)
                         declared = global_fixed(lo, hi, crop_shape)
                         mask = np.isfinite(declared)
-                        rows = local_rows(lo, hi)
+                        rows = coarse_rows(lo, hi, reference_nodes if cold_reference else None)
+                        reference_rows = None
+                        if need_reference and not cold_reference:
+                            reference_rows = coarse_rows(lo, hi, reference_nodes)
                         exterior = exterior_terms(lo, hi, rows) if assemble else None
-                        arguments = (lo, hi, low, high, target, weights, declared, mask, rows)
+                        arguments = (lo, hi, low, high, target, weights, declared, mask, rows, reference_rows)
                         job = pool.submit(residual_part, *arguments) if pool else residual_part(*arguments)
                         inflight.append((lo, low, high, weights, mask, rows, exterior, job))
-                        del target, weights, declared, mask, rows, exterior, arguments, job
+                        del target, weights, declared, mask, rows, reference_rows, exterior, arguments, job
                         while inflight and (len(inflight) > 2 * workers or inflight[0][-1].done()):
                             reduce(inflight.popleft())
                     while inflight:
@@ -868,7 +957,10 @@ def solve_blocks(
                 if assemble:
                     sp.save_npz(operator_path, space.matrix, compressed=False)
                     space.assembled = True
-                    progress = dict(progress, coarse_operator=dict(sha256=file_sha(operator_path)))
+                    recorded = dict(sha256=file_sha(operator_path))
+                if need_reference:
+                    reference_norm = math.sqrt(norm0_sq)
+                    progress = dict(progress, coarse_operator=dict(recorded, reference_residual_norm=reference_norm))
                     store.save_progress(progress)
                 if space.solve is None:
                     coarse_status.update(stage="solve")
@@ -876,8 +968,8 @@ def solve_blocks(
                     space.solve, space.info = space.solver(coarse_direct_limit, coarse_floor)
                 if stopped():
                     return emit("CHECKPOINTED_STOP")
-                norm, norm0 = math.sqrt(norm_sq), math.sqrt(norm0_sq)
-                relative = norm / norm0 if norm0 else None
+                norm = math.sqrt(norm_sq)
+                relative = norm / reference_norm if reference_norm else None
                 if coarse_divergence_sweeps and relative is not None:
                     history = [s.get("relative_residual") for s in progress.get("completed_sweeps") or []]
                     tail = history[-coarse_divergence_sweeps:] + [relative]
@@ -919,6 +1011,7 @@ def solve_blocks(
                     stage="apply",
                     correction_sha256=file_sha(correction_path),
                     residual_norm=norm,
+                    reference_residual_norm=reference_norm,
                     relative_residual=relative,
                     local_step_active=local_active,
                     step=step,
@@ -1006,24 +1099,18 @@ def solve_blocks(
                 if prefetch is not None and prefetch.available and block + 1 < len(ordered):
                     _, _, next_lo, next_hi = bounds(ordered[block + 1])
                     prefetch.submit(next_lo, next_hi)
-                # Restricting a static stencil (the costly template build) moves to the worker,
-                # with every store access of the batch behind one lock.
-                deferred = pool is not None and isinstance(constraints, StencilConstraints)
+                # A custom fixed provider and its receipt/cache bookkeeping stay on the caller.
+                deferred = pool is not None and fixed is None and type(constraints) is StencilConstraints
                 with store_lock:
                     current = store.read(lo, hi)
-                reader = locked_nodes if deferred else store.nodes
+                reader = exterior_reader(stamp if correction is not None else None, locked=deferred)
+                declared = None if fixed is None else global_fixed(lo, hi, crop_shape)
                 if correction is not None:
-                    current += pending_correction(lo, hi, stamp)
-                    reader = corrected_nodes(stamp, reader)
+                    current += pending_correction(lo, hi, stamp, declared)
                     coarse_status.update(stage="apply", next_block=block)
-                if constraints is None or deferred:
-                    rows = None
-                elif isinstance(constraints, StencilConstraints):
-                    rows = constraints.restrict(lo, hi, reader)
-                else:
-                    rows = constraints(lo, hi, reader)
-                if rows is not None and not isinstance(rows, QuadraticConstraints):
-                    raise ValueError("constraint provider must return local QuadraticConstraints")
+                rows = None if deferred else local_rows(lo, hi, reader)
+                if pool is not None and rows is not None and type(constraints) is not StencilConstraints:
+                    rows = rows.with_targets(rows.targets)  # A callback may reuse its targets on the next block.
                 fixed_values = np.full(crop_shape, np.nan)
                 for axis in range(3):
                     for side, internal in ((0, lo[axis] > 0), (-1, hi[axis] < shape[axis])):
@@ -1031,18 +1118,11 @@ def solve_blocks(
                             plane: list[slice | int] = [slice(None)] * 3
                             plane[axis] = side
                             fixed_values[tuple(plane)] = current[tuple(plane)]
-                if fixed is None:
+                if declared is None:
                     if not lo.any():
                         fixed_values[0, 0, 0] = 0.0
                 else:
-                    declared = np.asarray(fixed(lo, hi))
-                    if declared.shape != crop_shape or declared.dtype.kind not in "iuf" or np.isinf(declared).any():
-                        raise ValueError("invalid fixed-value observation")
-                    declared = declared.astype(np.float64)
-                    label = "fixed:" + ",".join(map(str, (*lo, *hi)))
-                    _record_sources(seen, {label: hashlib.sha256(declared.tobytes()).hexdigest()})
-                    valid = np.isfinite(declared)
-                    fixed_values[valid] = declared[valid]
+                    np.copyto(fixed_values, declared, where=np.isfinite(declared))
                 if gate and stopped():
                     return "stop"
                 admitted()
@@ -1103,8 +1183,8 @@ def solve_blocks(
                 values = np.where(mask, job["fixed_values"], current)
                 moved = values.copy()
                 moved[owned] += delta
-                r, _ = block_residual(job["target"], job["weights"], spacing, rows, values, mask, str(where))
-                r_moved, _ = block_residual(job["target"], job["weights"], spacing, rows, moved, mask, str(where))
+                r = _current_residual(job["target"], job["weights"], spacing, rows, values, mask, str(where))
+                r_moved = _current_residual(job["target"], job["weights"], spacing, rows, moved, mask, str(where))
                 d = delta.astype(np.float64)
                 slope = float(np.sum(r[owned] * d))
                 curvature = float(np.sum((r - r_moved)[owned] * d))
@@ -1356,10 +1436,6 @@ def solve_blocks(
                 return None
 
             store_lock = threading.Lock()
-
-            def locked_nodes(flat):
-                with store_lock:
-                    return store.nodes(flat)
 
             worker_state = threading.local()
             worker_slots = itertools.count()

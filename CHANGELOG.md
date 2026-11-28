@@ -5,6 +5,14 @@ versions follow the GitHub releases.
 
 ## [Unreleased]
 
+### Fixed
+- Block solves read prescribed exterior fibre endpoints at their exact values, including
+  before the owning block is first written. A pending coarse correction applies only to
+  free nodes. Two-level Schwarz measures each residual against the same global reference
+  norm and keeps that norm in the checkpoint. Runs with constraints and crops that leave
+  part of the volume outside must start a fresh run directory when upgrading from an
+  earlier solver. A previous checkpoint can still be used with its original version.
+
 ### Added
 - `solve_blocks(colours=8)` (opt-in): colour-batched sweeps. Blocks are grouped by the
   parity of their chunk key (2 x 2 x 2); every block of a batch reads the field as it was

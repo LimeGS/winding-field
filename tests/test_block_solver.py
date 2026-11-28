@@ -87,6 +87,25 @@ def test_anisotropic_cross_block_run_persists_only_cores_and_pre_encoding_receip
     assert len(result["completed_sweeps"]) == 2
 
 
+@pytest.mark.parametrize("factor", [None, 2])
+def test_legacy_exterior_constraint_checkpoint_is_rejected_intact(tmp_path, factor):
+    options = dict(case(tmp_path), coarse_factor=factor)
+    root = tmp_path / "run"
+    runner()(root, **options)
+    checkpoint = root / "CHECKPOINT.json"
+    old = json.loads(checkpoint.read_bytes())
+    del old["identity"]["exterior_constraints_revision"]
+    checkpoint.write_text(json.dumps(old))
+
+    def contents():
+        return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    before = contents()
+    with pytest.raises(ValueError, match="checkpoint identity"):
+        runner()(root, resume=True, **options)
+    assert contents() == before
+
+
 def test_checkpoint_resume_reproduces_stored_bytes_support_and_sweep_maxima(tmp_path):
     options = case(tmp_path)
     uninterrupted = runner()(tmp_path / "full", **options)

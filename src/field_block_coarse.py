@@ -5,12 +5,11 @@ Two-level multiplicative Schwarz: before each sweep of local block solves, the g
 the coarse system ``P^T A P e = P^T r`` is solved in memory and ``P e`` is added to every owned
 core. Only the coarse grid (``factor**3`` times smaller) is ever held in memory.
 
-Every block contributes the rows of ``A`` that belong to its owned core, so the sum over blocks
-is the Galerkin product ``P^T A P`` of the global free-node operator. Constraint rows that leave
-a crop arrive from the caller's provider with their exterior terms moved into targets; their
-coarse coupling across the crop face is then dropped, which only weakens the correction. The
-residual itself is exact: core rows see every neighbour (``halo >= 1``) and the exterior values
-of cut rows are the current field.
+Each block contributes the rows of ``A`` owned by its core. Providers that expose exterior
+coefficients retain the full free-node Galerkin product across crop faces. A provider that
+only supplies local rows omits those exterior matrix couplings. For the residual, the
+provider moves the exterior values into the local targets. Fixed endpoints take their
+prescribed values in both the current field and the reference field.
 """
 
 from __future__ import annotations
@@ -357,12 +356,10 @@ class CoarseSpace:
         return solve, info
 
 
-def block_residual(target, weights, spacing, rows, values, fixed_mask, device) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(b - A x, b - A x_fixed)`` on the crop in float64; fixed rows are zero.
-
-    ``values`` hold the current field with exact fixed values already substituted. Only rows of
-    the owned core are meaningful; crop faces miss neighbours outside the crop.
-    """
+def _crop_residuals(
+    target, weights, spacing, rows, values, fixed_mask, device, with_reference
+) -> tuple[np.ndarray, ...]:
+    """Apply the crop operator once per requested field, sharing its RHS and constraints."""
     # Copies: cached observations may be read-only, which torch cannot wrap.
     w = torch.as_tensor(np.array(weights, dtype=np.float64), device=device)
     g = torch.as_tensor(np.array(target, dtype=np.float64), device=device)
@@ -382,7 +379,24 @@ def block_residual(target, weights, spacing, rows, values, fixed_mask, device) -
 
     r = b - apply(x)
     r[mask] = 0
+    if not with_reference:
+        return (r.cpu().numpy(),)
     anchored = torch.where(mask, x, torch.zeros_like(x))
     r0 = b - apply(anchored)
     r0[mask] = 0
     return r.cpu().numpy(), r0.cpu().numpy()
+
+
+def _current_residual(target, weights, spacing, rows, values, fixed_mask, device) -> np.ndarray:
+    return _crop_residuals(target, weights, spacing, rows, values, fixed_mask, device, False)[0]
+
+
+def block_residual(target, weights, spacing, rows, values, fixed_mask, device) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(b - A x, b - A x_fixed)`` on the crop in float64; fixed rows are zero.
+
+    ``values`` hold the current field with exact fixed values already substituted. Only rows of
+    the owned core are meaningful; crop faces miss neighbours outside the crop. Both residuals
+    use the supplied constraint targets, including any exterior contributions folded into them.
+    """
+    current, anchored = _crop_residuals(target, weights, spacing, rows, values, fixed_mask, device, True)
+    return current, anchored

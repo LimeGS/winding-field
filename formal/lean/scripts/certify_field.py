@@ -55,7 +55,26 @@ def field_literal(values):
     return f"⟨fun i => ({lean_list(numbers)} : List Int)[i]?.getD 0, {denominator}, by decide⟩"
 
 
-def certificate(spec, array, budget, witness):
+def checkpoint_field(root):
+    """Read the same decoded numbers as BlockStore while holding its writer lease."""
+    from field_store import BlockStore
+
+    manifest_path = root / "CHECKPOINT.json"
+    raw = manifest_path.read_bytes()
+    manifest = json.loads(raw, object_pairs_hook=unique_keys)
+    shape, chunk = manifest["shape"], manifest["chunk"]
+    with BlockStore(root, shape, chunk, manifest["identity"], resume=True) as store:
+        if manifest_path.read_bytes() != raw:
+            raise ValueError("checkpoint changed before its lease was acquired")
+        # Missing chunks otherwise decode as synthetic zero in the numerical reader.
+        expected = math.prod((extent + chunk - 1) // chunk for extent in shape)
+        if len(manifest["chunks"]) != expected:
+            raise ValueError("checkpoint does not contain every owned chunk")
+        field = store.read([0, 0, 0], shape)
+    return field, hashlib.sha256(raw).hexdigest()
+
+
+def certificate(spec, array, budget, witness, field_limit=None, optimum=None):
     dims = spec["shape_zyx"]
     if not isinstance(dims, list) or len(dims) != 3 or any(type(d) is not int or d <= 0 for d in dims):
         raise ValueError("expected three positive ZYX dimensions")
@@ -71,8 +90,9 @@ def certificate(spec, array, budget, witness):
             raise ValueError("duplicate hard anchor")
         anchors[i] = rational(v)
     rows = []
+    groups = {}
     for row in spec["observations"]:
-        if set(row) != {"terms", "target", "weight"}:
+        if set(row) - {"group"} != {"terms", "target", "weight"}:
             raise ValueError("an observation requires terms, target and weight")
         coeffs = {}
         for i, c in row["terms"]:
@@ -81,7 +101,27 @@ def certificate(spec, array, budget, witness):
         w, t = rational(row["weight"]), rational(row["target"])
         if w < 0:
             raise ValueError("negative observation weight")
-        rows.append((dict(sorted((i, c) for i, c in coeffs.items() if c)), t, w))
+        entry = (dict(sorted((i, c) for i, c in coeffs.items() if c)), t, w)
+        if "group" in row:
+            group = row["group"]
+            if type(group) is not int or group < 0:
+                raise ValueError("group must be a nonnegative integer")
+            if w:
+                groups.setdefault(group, []).append(entry)
+        else:
+            rows.append(entry)
+    if groups and witness is not None:
+        raise ValueError("the energy witness format currently accepts independent observations only")
+    # Weighted variance equals the sum of squared pair differences with
+    # weights wi*wj/mass. Apply only to small specifications in this checker.
+    for entries in groups.values():
+        mass = sum(weight for _, _, weight in entries)
+        for index, (left, lt, lw) in enumerate(entries):
+            for right, rt, rw in entries[index + 1 :]:
+                delta = left.copy()
+                for i, c in right.items():
+                    delta[i] = delta.get(i, 0) - c
+                rows.append(({i: c for i, c in sorted(delta.items()) if c}, lt - rt, lw * rw / mass))
     if not any(c and w for c, _, w in rows) and len(anchors) != size:
         raise ValueError("unconstrained volume without positive observations")
     if set(spec) - {"shape_zyx", "anchors", "observations", "sources"}:
@@ -109,6 +149,19 @@ def p : Problem := ⟨List.range {n}, rows, fun i => !({lean_list(anchors)} : Li
 def x : QField := {candidate}
 """
     nz, ny, nx = dims
+    if field_limit is not None:
+        if budget is not None or witness is not None or field_limit < 0:
+            raise ValueError("field accuracy needs its own nonnegative budget")
+        if not isinstance(optimum, list) or len(optimum) != n:
+            raise ValueError("provide one exact minimizing value per node")
+        reference = field_literal([rational(value) for value in optimum])
+        return (
+            header
+            + f"""def y : QField := {reference}
+def limit : Budget := ⟨{field_limit.numerator}, {field_limit.denominator}, by decide⟩
+example := checkFieldBudget_sound {nz} {ny} {nx} p x y limit (by decide)
+"""
+        )
     if budget is None:
         if witness is not None:
             raise ValueError("a dual witness requires an energy budget")
@@ -135,6 +188,29 @@ example := acceptsVolume_sound {nz} {ny} {nx} p x witness limit (by decide)
     )
 
 
+def request_options(raw, spec_bytes, optimum):
+    request = json.loads(raw, object_pairs_hook=unique_keys)
+    if not isinstance(request, dict) or request.get("version") != 1:
+        raise ValueError("expected a version 1 verification request")
+    if request.get("spec_sha256") != hashlib.sha256(spec_bytes).hexdigest():
+        raise ValueError("problem digest differs from the independent request")
+    keys = {"version", "spec_sha256", "property"}
+    match request.get("property"):
+        case "exact_minimum":
+            if request.keys() != keys or optimum is not None:
+                raise ValueError("unexpected exact-minimum options")
+            return None
+        case "max_error_turns":
+            if request.keys() != keys | {"tolerance", "raw_units_per_turn"} or optimum is None:
+                raise ValueError("field accuracy requires tolerance, calibration and a minimizing witness")
+            tolerance, step = rational(request["tolerance"]), rational(request["raw_units_per_turn"])
+            if tolerance < 0 or step <= 0:
+                raise ValueError("invalid tolerance or calibration")
+            return tolerance * step
+        case _:
+            raise ValueError("unknown verification property")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spec", type=Path)
@@ -142,14 +218,48 @@ def main(argv=None):
     parser.add_argument("--budget", type=rational, help="allowed absolute excess weighted energy")
     parser.add_argument("--witness", type=Path, help="JSON list of exact rational flux coefficients")
     parser.add_argument("--proof", type=Path, help="save the generated Lean source to a new file")
+    parser.add_argument("--request", type=Path, help="independent, versioned request pinning the problem digest")
+    parser.add_argument("--request-sha256", help="expected digest from a separately trusted request")
+    parser.add_argument("--optimum", type=Path, help="exact rational minimizer witness for a field budget")
     args = parser.parse_args(argv)
+    if (args.request and (args.budget is not None or args.witness)) or (
+        (args.optimum or args.request_sha256) and not args.request
+    ):
+        parser.error("use the versioned request independently of the legacy energy options")
     # Hash the same bytes we parse and certify, including the candidate array header.
     raw = args.spec.read_bytes()
     spec = json.loads(raw, object_pairs_hook=unique_keys)
     if not isinstance(spec, dict):
         raise ValueError("expected a JSON problem object")
-    field_bytes = args.field.read_bytes()
-    receipt = {"spec_sha256": hashlib.sha256(raw).hexdigest(), "field_sha256": hashlib.sha256(field_bytes).hexdigest()}
+    is_checkpoint = args.field.is_dir()
+    if is_checkpoint and not args.request:
+        parser.error("checkpoint verification requires an independent request")
+    receipt = {"spec_sha256": hashlib.sha256(raw).hexdigest()}
+    if is_checkpoint:
+        array, generation = checkpoint_field(args.field)
+        receipt["checkpoint_sha256"] = generation
+        canonical = io.BytesIO()
+        np.save(canonical, array, allow_pickle=False)
+        field_bytes = canonical.getvalue()
+    else:
+        field_bytes = args.field.read_bytes()
+        array = np.load(io.BytesIO(field_bytes), allow_pickle=False)
+    receipt["field_sha256"] = hashlib.sha256(field_bytes).hexdigest()
+    optimum = None
+    field_limit = None
+    if args.optimum:
+        raw_optimum = args.optimum.read_bytes()
+        optimum = json.loads(raw_optimum, object_pairs_hook=unique_keys)
+        receipt["optimum_sha256"] = hashlib.sha256(raw_optimum).hexdigest()
+    if args.request:
+        request = args.request.read_bytes()
+        digest = hashlib.sha256(request).hexdigest()
+        if args.request_sha256 is not None and args.request_sha256 != digest:
+            raise ValueError("verification request digest differs")
+        field_limit = request_options(request, raw, optimum)
+        receipt["request_sha256"] = digest
+        receipt["property"] = json.loads(request)["property"]
+        receipt["field_budget_raw"] = None if field_limit is None else str(field_limit)
     for source in spec.get("sources", []):
         if sha256(args.spec.parent / source["path"]) != source["sha256"]:
             raise ValueError(f"evidence hash mismatch: {source['path']}")
@@ -160,7 +270,7 @@ def main(argv=None):
         receipt["witness_sha256"] = hashlib.sha256(w).hexdigest()
     with tempfile.TemporaryDirectory() as work:
         script = Path(work) / "Field.lean"
-        proof = certificate(spec, np.load(io.BytesIO(field_bytes), allow_pickle=False), args.budget, witness).encode()
+        proof = certificate(spec, array, args.budget, witness, field_limit, optimum).encode()
         script.write_bytes(proof)
         receipt["proof_sha256"] = hashlib.sha256(proof).hexdigest()
         if args.proof:
@@ -169,7 +279,11 @@ def main(argv=None):
         run = subprocess.run(
             ["lake", "env", "lean", "-DwarningAsError=true", str(script)], cwd=PROJECT, capture_output=True, text=True
         )
-    receipt.update(certified=run.returncode == 0, energy_budget=None if args.budget is None else str(args.budget))
+    receipt.update(
+        certified=run.returncode == 0,
+        verdict="certified" if run.returncode == 0 else "inconclusive",
+        energy_budget=None if args.budget is None else str(args.budget),
+    )
     if run.returncode:
         receipt["kernel_diagnostic"] = (run.stdout + run.stderr).strip()
     print(json.dumps(receipt, indent=2))

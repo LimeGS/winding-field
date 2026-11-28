@@ -213,6 +213,32 @@ theorem acceptsVolume_sound (nz ny nx : Nat) (p : Problem) (x : QField) (z : Wit
   simp only [acceptsVolume, coversVolume, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
   exact ⟨h.1.1, h.1.2, accepts_sound p x z budget h.2⟩
 
+/-- Bound the distance between two rational fields without rounding either one. -/
+def WithinFieldBudget (p : Problem) (x y : QField) (limit : Budget) : Prop :=
+  ∀ i ∈ p.nodes,
+    (displacement x y i).natAbs * limit.den ≤ limit.num * x.den * y.den
+
+def checkFieldBudget (nz ny nx : Nat) (p : Problem) (x y : QField) (limit : Budget) : Bool :=
+  coversVolume nz ny nx p && checkFeasible p x && check p y &&
+    p.nodes.all (fun i => decide
+      ((displacement x y i).natAbs * limit.den ≤ limit.num * x.den * y.den))
+
+/-- Certify proximity to an exact minimizer checked against the original observations. -/
+theorem checkFieldBudget_sound (nz ny nx : Nat) (p : Problem) (x y : QField) (limit : Budget)
+    (h : checkFieldBudget nz ny nx p x y limit = true) :
+    0 < nz*ny*nx ∧ p.nodes = List.range (nz*ny*nx) ∧ Feasible p x ∧ Feasible p y ∧
+    (∀ z : QField, Feasible p z →
+      ((z.den : Int)*z.den) * objectiveNumerator p y ≤ ((y.den : Int)*y.den) * objectiveNumerator p z) ∧
+    WithinFieldBudget p x y limit := by
+  unfold checkFieldBudget at h
+  simp only [Bool.and_eq_true] at h
+  have full : (coversVolume nz ny nx p && check p y) = true := by rw [h.1.1.1, h.1.2]; rfl
+  have domain := checkVolume_sound nz ny nx p y full
+  refine ⟨domain.1, domain.2.1, (checkFeasible_iff p x).mp h.1.1.2, domain.2.2.1,
+    domain.2.2.2, ?_⟩
+  intro i hi
+  exact of_decide_eq_true (List.all_eq_true.mp h.2 i hi)
+
 end WindingPilot.DualBound
 
 #print axioms WindingPilot.DualBound.checkEquilibrium_iff

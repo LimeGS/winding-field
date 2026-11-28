@@ -5,6 +5,9 @@ on:
     paths:
       - 'formal/lean/**'
       - 'src/**'
+      - 'tools/run_coherence.py'
+      - 'benchmarks/winding/evaluate.py'
+      - 'tests/test_field_accuracy*.py'
       - 'tests/test_fibre_selection.py'
       - 'tests/test_coherence_pipeline.py'
       - 'tests/test_block_coarse.py'
@@ -18,6 +21,9 @@ on:
     paths:
       - 'formal/lean/**'
       - 'src/**'
+      - 'tools/run_coherence.py'
+      - 'benchmarks/winding/evaluate.py'
+      - 'tests/test_field_accuracy*.py'
       - 'tests/test_fibre_selection.py'
       - 'tests/test_coherence_pipeline.py'
       - 'tests/test_block_coarse.py'

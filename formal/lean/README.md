@@ -119,3 +119,33 @@ the same factor as the objective. The receipt binds the field, problem and gener
 SHA-256; rejection returns a nonzero exit code. The JSON/NPY translation is part of the
 trusted bridge. This tool checks supplied affine observations. It cannot infer input
 completeness, CT calibration or anatomical sheet identity from their hashes.
+
+### Pin the request and check the maximum field error
+
+Use `--request request.json` to pin the SHA-256 of the independently supplied
+problem. A request with property `exact_minimum` needs version 1 and
+`spec_sha256`. For a nodewise budget, use:
+
+```json
+{"version":1,"spec_sha256":"<digest>","property":"max_error_turns","tolerance":"1/100","raw_units_per_turn":"3/2"}
+```
+
+Supply `--optimum optimum.json` with one exact rational value per node in flat
+ZYX order. Lean checks the witness as a global minimizer and checks every
+decoded candidate value against it in the requested units. For objectives
+with multiple minimizers this certifies distance to the supplied minimizer.
+The trusted request must come from the consumer or an independently frozen
+test. A replacement request can describe a different problem and guarantee.
+
+The field argument accepts an NPY or a BlockStore directory for this mode.
+The latter requires the core Python dependencies. The checker holds the
+writer lease during decoding, requires every owned chunk, and records the
+checkpoint manifest digest. Its field digest identifies the canonical NPY
+encoding of the decoded snapshot. This path reads the dense field into
+memory and uses the core codec as a trusted reader.
+
+Quadratic observations can include a nonnegative integer `group`. The
+checker expands each complete group's weighted variance into rational pair
+differences. The expanded problem is checked in Lean. The JSON translation
+and group expansion are trusted, and the expansion targets small cases.
+The legacy dual witness format still requires independent rows.

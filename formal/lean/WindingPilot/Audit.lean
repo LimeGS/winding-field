@@ -228,3 +228,4 @@ import WindingPilot.DualBound
 #print axioms WindingPilot.DualBound.accepts_sound
 
 #print axioms WindingPilot.DualBound.acceptsVolume_sound
+#print axioms WindingPilot.DualBound.checkFieldBudget_sound

@@ -48,6 +48,8 @@ For a mixture of independent observations and several consensus groups, the mode
 
 ## Numerical correspondence
 
+An anchored two-node bridge saves and reloads two binary64 solver results. Lean decodes their persisted words and checks exact optimality in the first problem and an absolute energy gap of at most 10⁻²⁸ in the problem with minimizer 5/3. A one-turn displacement of the free node fails the second certificate. [Saved-field test](bridge/test_saved_optimality_bridge.py)
+
 The kernel uses exact integers with denominators cleared. The Python bridge compares finite cases for NumPy fibre selection, raw FP64 Galerkin assembly, residuals, group restriction and the runner’s committed local and coarse energy steps. The restart test kills a solver subprocess under block and sweep checkpoints and compares the resumed and uninterrupted fields, chunk hashes and residual histories for FP32 and FP64 local solves. [Residual and consensus tests](bridge/test_residual_consensus_bridge.py) · [Energy-step tests](bridge/test_committed_energy_bridge.py) · [Restart test](../../tests/test_schwarz_restart_contract.py)
 
 The end-to-end precision benchmark compares the production runner against an independent dense FP64 reference on a small anchored 3D problem with crossing pairs. It measures free residual and field error with explicit tolerances, and it can run on CPU or CUDA. Device rounding, checkpoint storage precision and convergence rates require measurements on the implementation. [Bridge tests](bridge/) · [Precision benchmark](../../benchmarks/winding/schwarz_precision.py)

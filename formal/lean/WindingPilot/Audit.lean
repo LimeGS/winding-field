@@ -1,5 +1,10 @@
 import WindingPilot.Examples
 import WindingPilot.Galerkin
+import WindingPilot.Residual
+import WindingPilot.Consensus
+import WindingPilot.Energy
+import WindingPilot.Schwarz
+import WindingPilot.GroupedEnergy
 
 -- Exhaustive inventory of every explicitly named theorem, including helpers.
 #print axioms WindingPilot.lowerBound_spec
@@ -89,3 +94,106 @@ import WindingPilot.Galerkin
 #print axioms WindingPilot.Galerkin.assembled_eq_global
 #print axioms WindingPilot.Galerkin.assembled_symmetric
 #print axioms WindingPilot.Galerkin.global_scaled
+
+#print axioms WindingPilot.Residual.physical_fixed
+#print axioms WindingPilot.Residual.physical_free
+#print axioms WindingPilot.Residual.materialize_preserves_read
+#print axioms WindingPilot.Residual.reference_from_sweep
+#print axioms WindingPilot.Residual.crop_row_defect
+#print axioms WindingPilot.Residual.total_filter_zero
+#print axioms WindingPilot.Residual.total_sub
+#print axioms WindingPilot.Residual.local_eq_global
+#print axioms WindingPilot.Residual.total_congr_on
+#print axioms WindingPilot.Residual.owned_residual_sum
+#print axioms WindingPilot.Residual.assembled_rhs_eq_global
+#print axioms WindingPilot.Residual.assembled_norm_sq_eq_global
+#print axioms WindingPilot.Residual.reference_norm_partition_sweep
+#print axioms WindingPilot.Residual.rowValue_add
+#print axioms WindingPilot.Residual.global_residual_shift
+#print axioms WindingPilot.Residual.rhs_shift_galerkin_column
+
+#print axioms WindingPilot.Consensus.denominator_pos
+#print axioms WindingPilot.Consensus.total_sub
+#print axioms WindingPilot.Consensus.weightedSum_sub
+#print axioms WindingPilot.Consensus.centered_sub
+#print axioms WindingPilot.Consensus.evaluate_split
+#print axioms WindingPilot.Consensus.localDeviation_eq_global
+#print axioms WindingPilot.Consensus.localResidual_eq_global
+#print axioms WindingPilot.Consensus.normalColumn_sub
+#print axioms WindingPilot.Consensus.localEquation_eq_global
+#print axioms WindingPilot.Consensus.total_zero_on
+#print axioms WindingPilot.Consensus.globalEquation_zero_of_no_column
+#print axioms WindingPilot.Consensus.weight_zero_of_mass_zero
+#print axioms WindingPilot.Consensus.zero_mass_residual
+#print axioms WindingPilot.Consensus.zero_mass_equation
+#print axioms WindingPilot.Consensus.positive_mass_equation
+#print axioms WindingPilot.Consensus.exterior_sample_changes_equation
+#print axioms WindingPilot.Consensus.weightedSum_add
+#print axioms WindingPilot.Consensus.weightedSum_const
+#print axioms WindingPilot.Consensus.weightedSum_scale
+#print axioms WindingPilot.Consensus.weightedSum_offset_square
+#print axioms WindingPilot.Consensus.orderedPairEnergy_expanded
+#print axioms WindingPilot.Consensus.centeredEnergy_positive_mass
+#print axioms WindingPilot.Consensus.weightedSum_zero_of_mass_zero
+#print axioms WindingPilot.Consensus.centered_energy_eq_pairs
+#print axioms WindingPilot.Consensus.weightedSum_square_nonnegative
+#print axioms WindingPilot.Consensus.centered_energy_nonnegative
+#print axioms WindingPilot.Consensus.zero_mass_energy
+#print axioms WindingPilot.Consensus.localEnergy_eq_global
+
+#print axioms WindingPilot.Energy.committed_outside
+#print axioms WindingPilot.Energy.response_advance
+#print axioms WindingPilot.Energy.residual_advance
+#print axioms WindingPilot.Energy.energy_identity
+#print axioms WindingPilot.Energy.square_nonneg
+#print axioms WindingPilot.Energy.curvature_nonneg
+#print axioms WindingPilot.Energy.zero_safe
+#print axioms WindingPilot.Energy.one_safe
+#print axioms WindingPilot.Energy.stationary_safe
+#print axioms WindingPilot.Energy.localStep_safe
+#print axioms WindingPilot.Energy.coarseStep_safe
+#print axioms WindingPilot.Energy.nonpositive_step
+#print axioms WindingPilot.Energy.coarseStep_minimizes_change
+#print axioms WindingPilot.Energy.energy_nonincrease
+#print axioms WindingPilot.Energy.committed_energy_nonincrease
+#print axioms WindingPilot.Energy.coarse_energy_nonincrease
+#print axioms WindingPilot.Energy.response_add
+#print axioms WindingPilot.Energy.residual_add
+#print axioms WindingPilot.Energy.dot_transposeRows
+#print axioms WindingPilot.Energy.gain_from_residual
+#print axioms WindingPilot.Energy.curvature_from_normal
+#print axioms WindingPilot.Energy.residual_difference
+#print axioms WindingPilot.Energy.curvature_from_residuals
+#print axioms WindingPilot.Energy.prolonged_at
+#print axioms WindingPilot.Energy.masked_transfer_adjoint
+#print axioms WindingPilot.Energy.coarse_line_coefficients
+#print axioms WindingPilot.Energy.batch_row
+#print axioms WindingPilot.Energy.batch_energy_identity
+#print axioms WindingPilot.Energy.batch_energy_nonincrease
+#print axioms WindingPilot.Energy.coupling_zero_of_separate_rows
+#print axioms WindingPilot.Energy.disjoint_core_batch_can_increase
+
+#print axioms WindingPilot.Schwarz.groupScale_pos
+#print axioms WindingPilot.Schwarz.local_eq_global
+#print axioms WindingPilot.Schwarz.assembled_norm_eq_global
+#print axioms WindingPilot.Schwarz.reference_norm_partition_sweep
+
+#print axioms WindingPilot.GroupedEnergy.centered_scale
+#print axioms WindingPilot.GroupedEnergy.centered_add
+#print axioms WindingPilot.GroupedEnergy.centered_zero
+#print axioms WindingPilot.GroupedEnergy.transformed_response
+#print axioms WindingPilot.GroupedEnergy.transformed_residual
+#print axioms WindingPilot.GroupedEnergy.transformed_energy
+#print axioms WindingPilot.GroupedEnergy.scale_response
+#print axioms WindingPilot.GroupedEnergy.scale_residual
+#print axioms WindingPilot.GroupedEnergy.scale_energy
+#print axioms WindingPilot.Consensus.commonDenominator_pos
+#print axioms WindingPilot.GroupedEnergy.denominator_dvd_common
+#print axioms WindingPilot.GroupedEnergy.group_scale_exact
+#print axioms WindingPilot.GroupedEnergy.flat_energy
+#print axioms WindingPilot.GroupedEnergy.mixed_energy
+#print axioms WindingPilot.GroupedEnergy.mixed_local_nonincrease
+#print axioms WindingPilot.GroupedEnergy.mixed_coarse_nonincrease
+#print axioms WindingPilot.GroupedEnergy.scaled_order
+#print axioms WindingPilot.GroupedEnergy.local_step_scale
+#print axioms WindingPilot.GroupedEnergy.coarse_step_scale

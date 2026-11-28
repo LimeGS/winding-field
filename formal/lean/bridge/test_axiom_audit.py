@@ -94,8 +94,10 @@ end WindingPilot
         checker().declared_theorems(source + "theorem real : True := by trivial\n")
 
 
-def test_galerkin_namespace_is_qualified_and_must_match_its_end():
-    source = "namespace WindingPilot.Galerkin\ntheorem agrees : True := by trivial\nend WindingPilot.Galerkin"
-    assert checker().declared_theorems(source) == {"WindingPilot.Galerkin.agrees"}
+@pytest.mark.parametrize("module", ["Galerkin", "Residual", "Consensus", "Energy", "Schwarz", "GroupedEnergy"])
+def test_model_namespace_is_qualified_and_must_match_its_end(module):
+    ns = f"WindingPilot.{module}"
+    source = f"namespace {ns}\ntheorem agrees : True := by trivial\nend {ns}"
+    assert checker().declared_theorems(source) == {f"{ns}.agrees"}
     with pytest.raises(ValueError):
-        checker().declared_theorems(source.removesuffix(".Galerkin"))
+        checker().declared_theorems(source.removesuffix(f".{module}"))

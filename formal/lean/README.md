@@ -1,11 +1,14 @@
 # Numerical contracts in Lean
 
-The core has two Lean 4.19 specifications with executable Python comparisons.
+The Lean 4.19 project checks the fibre selector and four parts of the two-level Schwarz calculation. Each proof operates on exact arithmetic.
 
-| Contract | What the kernel checks | Link to the implementation |
+| Contract | What the kernel checks | Model |
 |---|---|---|
 | Fibre pair selection | Binary search and rank lookup reproduce the dense row-major enumeration for the same ranks and a predicate monotone within each row. | [Proof and source correspondence](FIBRE_SELECTOR.md) |
-| Two-level Schwarz | For weighted grid edges and interpolated fibre-pair rows, assembly over owned fine nodes gives exactly the global Galerkin matrix, entry by entry. The raw matrix is symmetric. | [Theorems](WindingPilot/Galerkin.lean) · [Core integration tests](bridge/test_galerkin_bridge.py) |
+| Galerkin operator | Assembly over owned fine nodes reproduces each entry of the raw global matrix for weighted grid edges and interpolated fibre-pair rows. The matrix is symmetric. | [Galerkin](WindingPilot/Galerkin.lean) |
+| Anchored residual and coarse right-hand side | Each owned free node has the global residual. Summing over the owners gives the projected right-hand side and the squared norm, including the fixed reference used across sweeps. | [Residual](WindingPilot/Residual.lean) |
+| Grouped consensus | Restricting a complete group preserves its centered residuals, local normal equations and energy when the exterior contributions are moved into the targets. | [Consensus](WindingPilot/Consensus.lean) |
+| Local and coarse energy steps | The guarded step applied to one committed direction has nonincreasing energy. The proof gives the interaction term for two directions taken from the same field. | [Energy](WindingPilot/Energy.lean) |
 
 ## Schwarz operator
 
@@ -17,7 +20,35 @@ Let `C[r,i]` be the signed coefficient on fine node `i` for row `r`, and `w[r]` 
 * `assembled_symmetric` proves symmetry before the solver filters weakly supported coarse nodes or explicitly symmetrizes the matrix.
 * `global_scaled` proves the common-denominator scaling law. Multiplying all weights by `s_w`, all row coefficients by `s_c` and all prolongation coefficients by `s_p` multiplies each entry by `s_w (s_c s_p)²`. This lets the bridge compare exact integer numerators for small rational problems.
 
-The formal domain is unbounded integers with the common-denominator interpretation above. The correspondence with Python is tested on raw `COARSE_OPERATOR.npz` checkpoints from [solve_blocks](../../src/block_solver.py). The fixtures specify the fine edges, fibre coefficients, anchor mask, crops and interpolation independently of the core. They exercise a fixed exterior endpoint, a free exterior endpoint, two ownership partitions, a short final coarse interval, and an interior fine node that interpolates all eight coarse corners. The chosen binary fractions permit exact comparisons with the FP64 output. Group-mean elimination, right-hand sides, energy steps, convergence, general floating-point error and CUDA execution have separate correctness requirements.
+The formal domain is unbounded integers with the common-denominator interpretation above. The correspondence with Python is tested on raw `COARSE_OPERATOR.npz` checkpoints from [solve_blocks](../../src/block_solver.py). The fixtures specify the fine edges, fibre coefficients, anchor mask, crops and interpolation independently of the core. They exercise a fixed exterior endpoint, a free exterior endpoint, two ownership partitions, a short final coarse interval, and an interior fine node that interpolates all eight coarse corners. The chosen binary fractions permit exact comparisons with the FP64 output. The matrix theorem concerns independent rows. Group-mean elimination has its own model below.
+
+## Anchored residual and sweep denominator
+
+For a physical field `x`, the fine residual on free nodes is `r(x) = Cᵀ diag(w) (t − Cx)`. Prescribed nodes have zero residual. An independent row restricts to the crop with target `t − C_out x_out`. For an owned node, every row omitted because it has no stencil coefficient in the crop has zero coefficient at that node. When each owned node lies in its crop and the owned lists partition the fine nodes, summing `Qᵀr(x)` and summing the squared residual over owners recover the respective global quantities. Updating the field by one masked prolongator column subtracts the corresponding Galerkin column from the coarse right-hand side. [Residual theorems](WindingPilot/Residual.lean)
+
+The sweep model reads the prescribed value at every fixed node, including exterior anchors. It reads the stored value at a committed free node and adds the pending coarse correction at a free node awaiting its write. Materializing that correction and clearing the pending flag preserves the physical field. The relative residual uses `‖r(x)‖ / ‖r(x_ref)‖`, where `x_ref` is zero on free nodes and equals the prescribed values on fixed nodes. Lean proves both squared sums and the reference sum's independence from block partition, visit state and iterate. The runner takes square roots, saves the reference norm for later sweeps and resumes, and records `relative_residual = None` (JSON `null`) when the reference norm is zero. [Sweep implementation](../../src/block_solver.py)
+
+For independent rows mixed with complete consensus groups, each group's normal equation enters the residual with the opposite sign. The model first combines all contributions at each free node using a common positive denominator `K`, then squares the result. This includes cross terms between groups and independent observations. The squared norm has denominator `K²` for the current field and the reference. The partition and sweep-state results apply to this mixture as well. [Mixed Schwarz residual](WindingPilot/Schwarz.lean)
+
+## Grouped consensus
+
+For one group, let `d_s = C_s x − t_s`, `W = Σ w_s` and, when `W > 0`, `μ = Σ w_s d_s / W`. The group normal equation uses `Cᵀ diag(w) (d − μ)`. This is the sign convention for matvec minus rhs. The local model computes matvec and rhs separately after shifting each target by its exterior stencil contribution. If the crop touches a group, its complete list of samples and their weights must participate in the mean. A sample with zero interior coefficients can still affect every interior equation through its target and weight. A group whose coefficients all vanish at a given column contributes zero there. A kernel-checked example gives −3 at an interior column with the complete group and 0 after dropping its exterior sample. [Consensus proof](WindingPilot/Consensus.lean) · [Restriction in the core](../../src/constraint_templates.py)
+
+For positive mass the proof represents each centered residual and normal equation by its numerator over `W`. It proves that the physical energy `Σ w_s (d_s − μ)²` is the sum of `w_s w_t (d_s − d_t)²` over **ordered** pairs divided by `2W`. The stored exact centered-energy numerator therefore has denominator `W²`. The model gives an empty or all-zero-weight group denominator one, mean zero, its original unweighted deviations, and zero normal equation and energy. The result applies separately to each complete group with fixed nonnegative weights. Recomputing robust weights changes the objective. [Centered energy and zero-mass theorems](WindingPilot/Consensus.lean)
+
+## Conditional energy decrease
+
+For a weighted least-squares objective `E(x) = Σ w_s (t_s − C_s x)²` and a proposed direction `d`, set `g = dᵀr(x)` and `c = dᵀAd`. The exact change is `E(x + a d) − E(x) = a² c − 2 a g`. The local direction keeps only owned free components of the crop update. With positive curvature the local guard accepts the full step if `2g ≥ c`, including equality. Otherwise it uses `max(0, g/c)`. The coarse direction is the masked prolongation of the proposed coarse correction, with step `clamp(g/c, 0, 1)`. Both rules return zero for nonpositive curvature. The kernel checks nonincrease for the direction and field used to compute these quantities. For a rational step `a = n/d`, the reported post-step energy numerator has denominator `d²`. [Energy theorems](WindingPilot/Energy.lean)
+
+Two simultaneous updates computed from a shared field have an additional term `2 uᵀAv`. The batch theorem gives nonincrease if each individual update is nonincreasing and the coupling is nonpositive. The coupling vanishes if each observation row sees at most one of the two updates. Disjoint ownership alone leaves open the possibility of a pair crossing cores. In the verified two-node example, either accepted full step lowers energy from 4 to 1, while applying both raises it to 16. The production runner evaluates the local guard for a nonzero move when `halo > 1` and `local_step` is active. Setting it to `True` enables it from the first sweep. The default `"auto"` requires a coarse level and activates when the relative residual first rises above its previous value, then stays active. The single-step result requires the energy policy to use coefficients for the actual commit. Convergence of arbitrary sweeps and energy behavior with a disabled guard are outside that result. [Batch identity and example](WindingPilot/Energy.lean)
+
+For a mixture of independent observations and several consensus groups, the model centers each group’s stencil coefficients **and** targets and then puts all rows in the same units. Let `K` be the product of the positive group denominators. Independent rows scale by `K`. Group `g` scales its centered numerators by `K / D_g`. Every contribution then has common energy denominator `K²`. The local and coarse nonincrease corollaries cover this mixed objective, and multiplying gain and curvature by the same positive integer preserves the rational step. The common product is a device for the proof. Production can compute each group mean directly. [Mixed energy and step invariance](WindingPilot/GroupedEnergy.lean)
+
+## Numerical correspondence
+
+The kernel uses exact integers with denominators cleared. The Python bridge compares finite cases for NumPy fibre selection, raw FP64 Galerkin assembly, residuals, group restriction and the runner’s committed local and coarse energy steps. The restart test kills a solver subprocess under block and sweep checkpoints and compares the resumed and uninterrupted fields, chunk hashes and residual histories for FP32 and FP64 local solves. [Residual and consensus tests](bridge/test_residual_consensus_bridge.py) · [Energy-step tests](bridge/test_committed_energy_bridge.py) · [Restart test](../../tests/test_schwarz_restart_contract.py)
+
+The end-to-end precision benchmark compares the production runner against an independent dense FP64 reference on a small anchored 3D problem with crossing pairs. It measures free residual and field error with explicit tolerances, and it can run on CPU or CUDA. Device rounding, checkpoint storage precision and convergence rates require measurements on the implementation. [Bridge tests](bridge/) · [Precision benchmark](../../benchmarks/winding/schwarz_precision.py)
 
 ## Run from the repository root
 
@@ -27,13 +58,25 @@ Install the core test dependencies for this checkout (Python 3.11 or 3.12) and m
 python -m pip install -e '.[test]'
 (cd formal/lean && lake --wfail build)
 python formal/lean/scripts/check_axioms.py
-python -m pytest -q formal/lean/bridge tests/test_fibre_selection.py
+python -m pytest -q formal/lean/bridge tests/test_fibre_selection.py tests/test_schwarz_restart_contract.py
 ```
 
-The audit checks the transitive dependencies of every declared theorem against the list of permitted Lean foundations. Each JSONL input line to `formal/lean/.lake/build/bin/galerkin_bridge` supplies `blocks` and `crops` (lists of fine-node ids), `free` (a Boolean mask), `weights`, `rows` (one coefficient vector per weight), and `prolongation` (one vector per fine node). Its output contains the integer matrices `global` and `assembled`.
+The audit checks the transitive dependencies of every declared theorem against the list of permitted Lean foundations. For the raw Galerkin matrix, each JSONL input line to `formal/lean/.lake/build/bin/galerkin_bridge` supplies `blocks` and `crops` (lists of fine-node ids), `free` (a Boolean mask), `weights`, `rows` (one coefficient vector per weight), and `prolongation` (one vector per fine node). Its output contains the integer matrices `global` and `assembled`.
 
 For example, fine node 1 is fixed in the following two-node grid. Both calculations give `[[3]]`.
 
 ```json
 {"blocks":[[0],[1]],"crops":[[0],[1]],"free":[true,false],"weights":[3],"rows":[[1,-1]],"prolongation":[[1],[1]]}
 ```
+
+The same executable accepts a `contract` field for the other Schwarz calculations. The mixed modes accept a `groups` label per row. Use `-1` for an independent observation and any nonnegative integer, including zero, for a consensus group. Mixed inputs require nonnegative weights. Each mode also reads per-row `targets` and per-node `prescribed`, `stored`, `correction` and `pending`.
+
+| Contract | Additional input | Output |
+|---|---|---|
+| `residual` | Independent rows | Physical field, global and owned residuals, projected rhs, current and reference squared norms |
+| `mixed-residual` | `groups` | Physical field, global and owned residual numerators, `den`, current and reference squared-norm numerators over `den²` |
+| `consensus` | One complete group with nonnegative weights | Numerators of global and owned normal equations and their common denominator |
+| `energy-local` | `activeBlock`, fine-node `direction` and optional `groups` | Committed direction, gain, curvature, rational step, initial energy and post-step numerator |
+| `energy-coarse` | `coarseCorrection` and optional `groups` | Prolonged direction and the same energy quantities |
+
+Both energy modes accept the same group labels as `mixed-residual` (`-1` for an independent row, nonnegative labels for consensus groups). When `groups` is present, the result includes `energyScale`, the square of the product of the group denominators. Divide `before`, `gain` and `curvature` by this scale to recover their physical values. The `step` pair is the step numerator and denominator. The physical post-step energy equals `afterNumerator / (energyScale × step[1]²)`. Omit `groups` for independent rows with implicit scale 1.

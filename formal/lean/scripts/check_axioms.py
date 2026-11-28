@@ -6,6 +6,15 @@ import subprocess
 from pathlib import Path
 
 ALLOWED = {"propext", "Classical.choice", "Quot.sound"}
+MODEL_NAMESPACES = {
+    "WindingPilot",
+    "WindingPilot.Galerkin",
+    "WindingPilot.Residual",
+    "WindingPilot.Consensus",
+    "WindingPilot.Energy",
+    "WindingPilot.Schwarz",
+    "WindingPilot.GroupedEnergy",
+}
 RECORD = re.compile(r"'([\w.']+)' (?:depends on axioms:\s*\[([^\]]*)\]|does not depend on any axioms)")
 
 
@@ -76,7 +85,7 @@ def declared_theorems(source: str) -> set[str]:
     if len(namespaces) != 1 or len(ends) != 1:
         raise ValueError("expected one WindingPilot namespace with an explicit end")
     namespace = namespaces[0].group(1)
-    if namespace not in {"WindingPilot", "WindingPilot.Galerkin"} or ends[0].group(1) != namespace:
+    if namespace not in MODEL_NAMESPACES or ends[0].group(1) != namespace:
         raise ValueError("unexpected or mismatched namespace")
     if any(not namespaces[0].end() < item.start() < ends[0].start() for item in declarations):
         raise ValueError("theorem outside the supported namespace")

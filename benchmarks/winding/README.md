@@ -155,3 +155,32 @@ The evaluator reuses solver-free helpers in `src/` (`common`, `patch_check`,
 predictions from any producer that satisfies the case's frame/units contract.
 The project's current producer runner is `tools/run_coherence.py`; generating
 fields and evaluating them remain separate operations.
+
+## Schwarz numerical and physical measurements
+
+Run these from the core repository. Precision and throughput exercise the disk-backed solver directly. Each run writes a new JSON file with the configuration and measurements.
+
+| Driver | Measurement |
+|---|---|
+| [schwarz_precision.py](schwarz_precision.py) | Two anchored blocks with fractional crossing pairs against a separately assembled dense FP64 least-squares solution. Reports the largest error before encoding, after decoding, and from the codec alone. |
+| [schwarz_throughput.py](schwarz_throughput.py) | Configurable grid, actual coarse and local solves, checkpoint I/O and analytic field error. CUDA timings synchronize the device. Reports peak allocated and reserved PyTorch memory. |
+| [compare_schwarz_tiles.py](compare_schwarz_tiles.py) | Two production CLI solve paths on the same frozen prepared volume and shared prior. Measures raw and phase-aligned error against a global SciPy reference, coverage and free-node residual. Optional independently annotated sheets supply physical distances. |
+| [schwarz_trace_holdout.py](schwarz_trace_holdout.py) | Removes complete streamline IDs before fitting the prior and both routes. Reports field variation along the held-out automatic traces, with coverage on source-supported vertices. |
+
+For precision, select the actual device and kernel. Use the throughput driver for accelerator timings at a representative volume and pair count. Check each device with the same tolerances, sweeps and kernel settings. The throughput driver's module documentation includes an eight-block 256³ example and its memory budgets.
+
+```sh
+python benchmarks/winding/schwarz_precision.py --device cpu --output precision-cpu.json
+python benchmarks/winding/schwarz_precision.py --device cuda:0 --kernel eager --output precision-gpu.json
+```
+
+For the route comparison, point `PYTHONPATH` to this checkout's `src` and the CLI checkout's `src` and install their numerical dependencies. The small-ROI experiment uses a manually staged pair of overlapping tiles and the CLI's field solve and overlap merge. `--cli-source-archive` optionally binds the two CLI source files to the ZIP containing their revision. Both drivers accept a prepared case with its CT metadata, frozen predictor maps and fibre database.
+
+```sh
+python benchmarks/winding/compare_schwarz_tiles.py --prepared "$PREPARED" --output route-results --schwarz-sweeps 1 4 8
+python benchmarks/winding/schwarz_trace_holdout.py --prepared "$PREPARED" --output holdout-results --count 6 --seed 17
+```
+
+The surface reference must use the same world frame and CT metadata checksum as the prepared data. Set its signed wrap levels and phase anchor independently of the two predictions. Each sample records a physical XYZ position, unit normal and measured half-gap. The summary retains uncovered samples in the all-sample coverage and half-gap rates. Automatically traced curves evaluate consistency with a predictor that also informed the solve. A physical sheet-identity result requires independent annotations.
+
+The optional end-to-end surface control runs the actual CLI solve and merge on a volume with known planes. With the CLI on the same import path, run `python -m pytest -q benchmarks/winding/cli_surface_check.py`. The core-only suite exercises the independent distances, coverage and gauge calculations separately.

@@ -195,7 +195,7 @@ def test_kernel_verifies_field_emitted_by_external_tile_merge(tmp_path):
             }
         )
     )
-    checker = Path(__file__).resolve().parents[2] / "formal/lean/scripts/certify_field.py"
+    checker = Path(__file__).resolve().parents[2] / "lean-verification/scripts/certify_field.py"
     run = subprocess.run(
         [sys.executable, str(checker), str(spec), str(output), "--request", str(request)],
         capture_output=True,

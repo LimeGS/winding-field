@@ -42,7 +42,7 @@ def certify_outputs(root, plan, destination, *, required=(), plan_digest=None):
         names.add(name)
         cmd = [
             sys.executable,
-            str(BASE / "formal/lean/scripts/certify_field.py"),
+            str(BASE / "lean-verification/scripts/certify_field.py"),
             str((plan.parent / declaration["spec"]).resolve()),
             str(field),
             "--request",

@@ -11,13 +11,13 @@ import numpy as np
 import pytest
 
 PILOT = Path(__file__).resolve().parents[1]
-ROOT = PILOT.parents[1]
+ROOT = PILOT.parent
 SEED = 20261104
 
 
 def run_batch(cases):
     executable = PILOT / ".lake/build/bin/pilot_bridge"
-    assert executable.is_file(), "Missing Lean bridge: run lake build in formal/lean (never skip this check)"
+    assert executable.is_file(), "Missing Lean bridge: run lake build in lean-verification (never skip this check)"
     result = subprocess.run(
         [str(executable)],
         input="".join(json.dumps(case) + "\n" for case in cases),

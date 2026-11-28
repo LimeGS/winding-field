@@ -3,7 +3,7 @@ name: Lean numerical contracts
 on:
   pull_request:
     paths:
-      - 'formal/lean/**'
+      - 'lean-verification/**'
       - 'src/**'
       - 'tools/run_coherence.py'
       - 'benchmarks/winding/evaluate.py'
@@ -19,7 +19,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'formal/lean/**'
+      - 'lean-verification/**'
       - 'src/**'
       - 'tools/run_coherence.py'
       - 'benchmarks/winding/evaluate.py'
@@ -60,20 +60,20 @@ jobs:
           "$RUNNER_TEMP/elan-installer/elan-init" -y --no-modify-path --default-toolchain none
           echo "$ELAN_HOME/bin" >> "$GITHUB_PATH"
       - name: Build proofs and executable references
-        working-directory: formal/lean
+        working-directory: lean-verification
         run: |
           lean --version
           lake --version
           lake --wfail build
       - name: Audit transitive axioms
-        run: python formal/lean/scripts/check_axioms.py
+        run: python lean-verification/scripts/check_axioms.py
       - name: Install existing Python test dependencies
         run: |
           python -m pip install 'torch>=2.1,<3' --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e '.[test]'
       - name: Compare Lean references with the numerical core
         run: >-
-          python -m pytest -q -s formal/lean/bridge tests/test_fibre_selection.py
+          python -m pytest -q -s lean-verification/bridge tests/test_fibre_selection.py
           tests/test_block_exterior_residual.py tests/test_schwarz_restart_contract.py
           benchmarks/winding/test_schwarz_precision.py benchmarks/winding/test_compare_schwarz_tiles.py
       - name: Check solver precision before and after checkpoint encoding

@@ -19,7 +19,7 @@ from certificate_chunks import frozen_rows, owner_problems
 from certificate_inputs import grid_rows, node, rational, sha256, unique_keys
 
 PROJECT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT.parents[1] / "src"))
+sys.path.insert(0, str(PROJECT.parent / "src"))
 
 
 def scaled(values):

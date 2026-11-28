@@ -22,19 +22,19 @@ Let `C[r,i]` be the signed coefficient on fine node `i` for row `r`, and `w[r]` 
 * `assembled_symmetric` proves symmetry before the solver filters weakly supported coarse nodes or explicitly symmetrizes the matrix.
 * `global_scaled` proves the common-denominator scaling law. Multiplying all weights by `s_w`, all row coefficients by `s_c` and all prolongation coefficients by `s_p` multiplies each entry by `s_w (s_c s_p)²`. This lets the bridge compare exact integer numerators for small rational problems.
 
-The formal domain is unbounded integers with the common-denominator interpretation above. The correspondence with Python is tested on raw `COARSE_OPERATOR.npz` checkpoints from [solve_blocks](../../src/block_solver.py). The fixtures specify the fine edges, fibre coefficients, anchor mask, crops and interpolation independently of the core. They exercise a fixed exterior endpoint, a free exterior endpoint, two ownership partitions, a short final coarse interval, and an interior fine node that interpolates all eight coarse corners. The chosen binary fractions permit exact comparisons with the FP64 output. The matrix theorem concerns independent rows. Group-mean elimination has its own model below.
+The formal domain is unbounded integers with the common-denominator interpretation above. The correspondence with Python is tested on raw `COARSE_OPERATOR.npz` checkpoints from [solve_blocks](../src/block_solver.py). The fixtures specify the fine edges, fibre coefficients, anchor mask, crops and interpolation independently of the core. They exercise a fixed exterior endpoint, a free exterior endpoint, two ownership partitions, a short final coarse interval, and an interior fine node that interpolates all eight coarse corners. The chosen binary fractions permit exact comparisons with the FP64 output. The matrix theorem concerns independent rows. Group-mean elimination has its own model below.
 
 ## Anchored residual and sweep denominator
 
 For a physical field `x`, the fine residual on free nodes is `r(x) = Cᵀ diag(w) (t − Cx)`. Prescribed nodes have zero residual. An independent row restricts to the crop with target `t − C_out x_out`. For an owned node, every row omitted because it has no stencil coefficient in the crop has zero coefficient at that node. When each owned node lies in its crop and the owned lists partition the fine nodes, summing `Qᵀr(x)` and summing the squared residual over owners recover the respective global quantities. Updating the field by one masked prolongator column subtracts the corresponding Galerkin column from the coarse right-hand side. [Residual theorems](WindingPilot/Residual.lean)
 
-The sweep model reads the prescribed value at every fixed node, including exterior anchors. It reads the stored value at a committed free node and adds the pending coarse correction at a free node awaiting its write. Materializing that correction and clearing the pending flag preserves the physical field. The relative residual uses `‖r(x)‖ / ‖r(x_ref)‖`, where `x_ref` is zero on free nodes and equals the prescribed values on fixed nodes. Lean proves both squared sums and the reference sum's independence from block partition, visit state and iterate. The runner takes square roots, saves the reference norm for later sweeps and resumes, and records `relative_residual = None` (JSON `null`) when the reference norm is zero. [Sweep implementation](../../src/block_solver.py)
+The sweep model reads the prescribed value at every fixed node, including exterior anchors. It reads the stored value at a committed free node and adds the pending coarse correction at a free node awaiting its write. Materializing that correction and clearing the pending flag preserves the physical field. The relative residual uses `‖r(x)‖ / ‖r(x_ref)‖`, where `x_ref` is zero on free nodes and equals the prescribed values on fixed nodes. Lean proves both squared sums and the reference sum's independence from block partition, visit state and iterate. The runner takes square roots, saves the reference norm for later sweeps and resumes, and records `relative_residual = None` (JSON `null`) when the reference norm is zero. [Sweep implementation](../src/block_solver.py)
 
 For independent rows mixed with complete consensus groups, each group's normal equation enters the residual with the opposite sign. The model first combines all contributions at each free node using a common positive denominator `K`, then squares the result. This includes cross terms between groups and independent observations. The squared norm has denominator `K²` for the current field and the reference. The partition and sweep-state results apply to this mixture as well. [Mixed Schwarz residual](WindingPilot/Schwarz.lean)
 
 ## Grouped consensus
 
-For one group, let `d_s = C_s x − t_s`, `W = Σ w_s` and, when `W > 0`, `μ = Σ w_s d_s / W`. The group normal equation uses `Cᵀ diag(w) (d − μ)`. This is the sign convention for matvec minus rhs. The local model computes matvec and rhs separately after shifting each target by its exterior stencil contribution. If the crop touches a group, its complete list of samples and their weights must participate in the mean. A sample with zero interior coefficients can still affect every interior equation through its target and weight. A group whose coefficients all vanish at a given column contributes zero there. A kernel-checked example gives −3 at an interior column with the complete group and 0 after dropping its exterior sample. [Consensus proof](WindingPilot/Consensus.lean) · [Restriction in the core](../../src/constraint_templates.py)
+For one group, let `d_s = C_s x − t_s`, `W = Σ w_s` and, when `W > 0`, `μ = Σ w_s d_s / W`. The group normal equation uses `Cᵀ diag(w) (d − μ)`. This is the sign convention for matvec minus rhs. The local model computes matvec and rhs separately after shifting each target by its exterior stencil contribution. If the crop touches a group, its complete list of samples and their weights must participate in the mean. A sample with zero interior coefficients can still affect every interior equation through its target and weight. A group whose coefficients all vanish at a given column contributes zero there. A kernel-checked example gives −3 at an interior column with the complete group and 0 after dropping its exterior sample. [Consensus proof](WindingPilot/Consensus.lean) · [Restriction in the core](../src/constraint_templates.py)
 
 For positive mass the proof represents each centered residual and normal equation by its numerator over `W`. It proves that the physical energy `Σ w_s (d_s − μ)²` is the sum of `w_s w_t (d_s − d_t)²` over **ordered** pairs divided by `2W`. The stored exact centered-energy numerator therefore has denominator `W²`. The model gives an empty or all-zero-weight group denominator one, mean zero, its original unweighted deviations, and zero normal equation and energy. The result applies separately to each complete group with fixed nonnegative weights. Recomputing robust weights changes the objective. [Centered energy and zero-mass theorems](WindingPilot/Consensus.lean)
 
@@ -50,9 +50,9 @@ For a mixture of independent observations and several consensus groups, the mode
 
 An anchored two-node bridge saves and reloads two binary64 solver results. Lean decodes their persisted words and checks exact optimality in the first problem and an absolute energy gap of at most 10⁻²⁸ in the problem with minimizer 5/3. A one-turn displacement of the free node fails the second certificate. [Saved-field test](bridge/test_saved_optimality_bridge.py)
 
-The kernel uses exact integers with denominators cleared. The Python bridge compares finite cases for NumPy fibre selection, raw FP64 Galerkin assembly, residuals, group restriction and the runner’s committed local and coarse energy steps. The restart test kills a solver subprocess under block and sweep checkpoints and compares the resumed and uninterrupted fields, chunk hashes and residual histories for FP32 and FP64 local solves. [Residual and consensus tests](bridge/test_residual_consensus_bridge.py) · [Energy-step tests](bridge/test_committed_energy_bridge.py) · [Restart test](../../tests/test_schwarz_restart_contract.py)
+The kernel uses exact integers with denominators cleared. The Python bridge compares finite cases for NumPy fibre selection, raw FP64 Galerkin assembly, residuals, group restriction and the runner’s committed local and coarse energy steps. The restart test kills a solver subprocess under block and sweep checkpoints and compares the resumed and uninterrupted fields, chunk hashes and residual histories for FP32 and FP64 local solves. [Residual and consensus tests](bridge/test_residual_consensus_bridge.py) · [Energy-step tests](bridge/test_committed_energy_bridge.py) · [Restart test](../tests/test_schwarz_restart_contract.py)
 
-The end-to-end precision benchmark compares the production runner against an independent dense FP64 reference on a small anchored 3D problem with crossing pairs. It measures free residual and field error with explicit tolerances, and it can run on CPU or CUDA. Device rounding, checkpoint storage precision and convergence rates require measurements on the implementation. [Bridge tests](bridge/) · [Precision benchmark](../../benchmarks/winding/schwarz_precision.py)
+The end-to-end precision benchmark compares the production runner against an independent dense FP64 reference on a small anchored 3D problem with crossing pairs. It measures free residual and field error with explicit tolerances, and it can run on CPU or CUDA. Device rounding, checkpoint storage precision and convergence rates require measurements on the implementation. [Bridge tests](bridge/) · [Precision benchmark](../benchmarks/winding/schwarz_precision.py)
 
 ## Run from the repository root
 
@@ -60,12 +60,12 @@ Install the core test dependencies for this checkout (Python 3.11 or 3.12) and m
 
 ```sh
 python -m pip install -e '.[test]'
-(cd formal/lean && lake --wfail build)
-python formal/lean/scripts/check_axioms.py
-python -m pytest -q formal/lean/bridge tests/test_fibre_selection.py tests/test_schwarz_restart_contract.py
+(cd lean-verification && lake --wfail build)
+python lean-verification/scripts/check_axioms.py
+python -m pytest -q lean-verification/bridge tests/test_fibre_selection.py tests/test_schwarz_restart_contract.py
 ```
 
-The audit checks the transitive dependencies of every declared theorem against the list of permitted Lean foundations. For the raw Galerkin matrix, each JSONL input line to `formal/lean/.lake/build/bin/galerkin_bridge` supplies `blocks` and `crops` (lists of fine-node ids), `free` (a Boolean mask), `weights`, `rows` (one coefficient vector per weight), and `prolongation` (one vector per fine node). Its output contains the integer matrices `global` and `assembled`.
+The audit checks the transitive dependencies of every declared theorem against the list of permitted Lean foundations. For the raw Galerkin matrix, each JSONL input line to `lean-verification/.lake/build/bin/galerkin_bridge` supplies `blocks` and `crops` (lists of fine-node ids), `free` (a Boolean mask), `weights`, `rows` (one coefficient vector per weight), and `prolongation` (one vector per fine node). Its output contains the integer matrices `global` and `assembled`.
 
 For example, fine node 1 is fixed in the following two-node grid. Both calculations give `[[3]]`.
 
@@ -91,8 +91,8 @@ For a small regression volume, give the verifier a problem written from the inpu
 and an FP32 or FP64 NPY produced by any solver. From the repository root run:
 
 ```sh
-(cd formal/lean && lake --wfail build)
-python formal/lean/scripts/certify_field.py problem.json field.npy --proof result.lean
+(cd lean-verification && lake --wfail build)
+python lean-verification/scripts/certify_field.py problem.json field.npy --proof result.lean
 ```
 
 For a two-node field with a zero edge increment and an absolute observation of 2 on node 1,

@@ -140,7 +140,7 @@ def test_public_runner_publishes_only_when_b5_request_checks(tmp_path):
     config.write_text(json.dumps(data))
     output = tmp_path / "fields"
     sealed = tmp_path / "fields.certificates"
-    runner = Path(__file__).resolve().parents[3] / "tools/run_coherence.py"
+    runner = Path(__file__).resolve().parents[2] / "tools/run_coherence.py"
     args = [
         sys.executable,
         str(runner),

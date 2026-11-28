@@ -231,9 +231,10 @@ A prealigned dense NPY CT may also supply hard anchors. Declare `grid.ct`
 with a hash-bound `volume`, exact `black` intensity, explicit
 `exterior_faces` such as `["x_min"]`, and the prescribed `anchor` value.
 The checker derives hard rows exactly where the declared face is black.
-The CT must already be sampled on the nodal grid. Raw CT registration,
-prediction generation, and availability of remote or sharded volumes
-remain outside this input format.
+Supply CT `origin_xyz` and `spacing_xyz` to independently sample a native
+rectilinear NPY at the field coordinates using nearest neighbours. Raw CT
+registration, prediction generation and remote or sharded volumes remain
+outside this input format.
 
 The field argument can point at the CLI's published merge directory
 (`FIELD.json` and `field/CHECKPOINT.json`). Supply `geometry` in the
@@ -242,3 +243,27 @@ independent specification with `frame`, `origin_xyz`, `spacing_xyz`, and
 digest and any requested turns calibration. A reported missing tile
 prevents global certification. Invoke this check after the CLI finishes
 the merge.
+
+### Owner proofs and configured publication
+
+For independently declared affine rows, use `--block-nodes N` with an
+`exact_minimum` request. The checker covers consecutive flat ZYX owners and
+indexes rows on disk. Each proof folds exterior values from the same frozen
+field into the local target. A `rows_file` object with `path` and `sha256`
+streams NDJSON observation rows and enables owner mode (64 nodes by default).
+Published ZIPs include the proof for every owner and the owner inventory.
+The Lean composition theorem applies when the restrictions preserve the
+global normal entry at every owned node. The index and restriction generator
+are trusted, as is the existing field decoder. This mode handles independent
+quadratic rows and exact stationarity. A block containing very many incident
+rows may still produce a large local proof.
+
+Datasets can pin a certificate plan by declaring its path and SHA-256 in
+`artifacts.certificate_plan`. The coherence runner then verifies its
+published fields without additional flags. The analogous standalone keys
+are `legacy_certificate_plan`, `whole_certificate_plan`,
+`sealed_certificate_plan` and `pilot_certificate_plan`. A configured plan
+must include every required result for that runner and a failure blocks its
+success return. Outputs from a dataset without a plan remain numerical
+candidates. Raw solver APIs and the external CLI continue to require an
+independent request when obtaining a certificate.

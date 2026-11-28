@@ -232,6 +232,14 @@ def predict(args):
         (out / "progress.json").write_text(
             json.dumps(dict(completed=i + 1, total=len(geometry["initial_test"]["groups"])))
         )
+    from field_certification import certify_configured
+
+    certify_configured(
+        dataset,
+        out,
+        [str(Path(a["candidate"]).relative_to(out)) for a in artifacts],
+        key="sealed_certificate_plan",
+    )
     seal = dict(
         config=config,
         artifacts=artifacts,

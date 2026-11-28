@@ -259,6 +259,7 @@ def main(argv=None):
         raise FileExistsError(output)
     config["prediction_only"] = predict_only
     audit_rows = []
+    published = []
     started = time.time()
     for i, (members, (lower, upper)) in enumerate(slabs):
         target, weights, pairs, meta = load_paris_box(
@@ -306,6 +307,7 @@ def main(argv=None):
             meta["constraint_fibre_ids"],
         )
         metadata = save_field(path, field, meta, info, dataset["sheet_step"])
+        published.append(path)
         if audit:
             from paris_pair_check import score_pairs, summarize_rows
 
@@ -316,6 +318,14 @@ def main(argv=None):
             audit_rows.extend(rows)
             (audit / f"slab{i}_pairs.json").write_text(json.dumps(dict(rows=rows, summary=summary), allow_nan=False))
             np.savez(audit / f"slab{i}_constraints.npz", pairs=pairs, fiber_ids=meta["constraint_fibre_ids"])
+    if published:
+        from field_certification import certify_configured
+
+        root = published[0].parent
+        destination = audit.with_name(audit.name + ".certificates") if audit else Path(str(output) + ".certificates")
+        certify_configured(
+            dataset, root, [path.name for path in published], key="legacy_certificate_plan", destination=destination
+        )
     if audit:
         (audit / "pairs.json").write_text(
             json.dumps(dict(rows=audit_rows, summary=summarize_rows(audit_rows)), allow_nan=False)

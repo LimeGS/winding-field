@@ -17,6 +17,7 @@ MODEL_NAMESPACES = {
     "WindingPilot.Optimality",
     "WindingPilot.DualBound",
     "WindingPilot.Arrival",
+    "WindingPilot.Owned",
     "WindingPilot.Robust",
     "WindingPilot.ResidualAccuracy",
 }

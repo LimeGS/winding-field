@@ -937,6 +937,10 @@ def main(argv=None):
     except Exception as exc:
         receipt = dict(status="ERROR", error=dict(stage="input", type=type(exc).__name__, message=str(exc)))
     receipt["command"] = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
+    if args.config is not None:
+        from field_certification import certify_configured
+
+        certify_configured(dataset, args.output, ["assembled.npy", "monolithic.npy"], key="pilot_certificate_plan")
     (args.output / "receipt.json").write_text(json.dumps(receipt, indent=2, allow_nan=False) + "\n")
     print(json.dumps(dict(status=receipt["status"], gates=receipt.get("gates"), error=receipt.get("error"))))
     return 0 if receipt["status"] == "PASS" else 2

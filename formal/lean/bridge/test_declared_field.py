@@ -262,13 +262,21 @@ def test_independent_grid_recipe_reconstructs_edges_and_world_fibre(tmp_path):
         np.save(path, values)
         return {"path": name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
-    ct = np.array([[[0, 0, 0], [255, 255, 255]]], dtype=np.uint16)
+    ct = np.full((1, 5, 5), 255, dtype=np.uint16)
+    ct[:, 1, :] = 0
     recipe = {
         "spacing_xyz": spacing,
         "origin_xyz": [10, 20, 30],
         "target": operand("gradient.npy", gradient),
         "weights": operand("weights.npy", weights),
-        "ct": {"volume": operand("ct.npy", ct), "black": 0, "anchor": 0, "exterior_faces": ["y_min"]},
+        "ct": {
+            "volume": operand("ct.npy", ct),
+            "black": 0,
+            "anchor": 0,
+            "exterior_faces": ["y_min"],
+            "origin_xyz": [9, 19, 30],
+            "spacing_xyz": [1, 1, 1],
+        },
         "fibres": [{"from_xyz": ["21/2", 20, 30], "to_xyz": [12, 20, 30], "target": 0, "weight": 3}],
     }
     spec.write_text(json.dumps({"shape_zyx": shape, "anchors": [], "grid": recipe}))
@@ -283,7 +291,8 @@ def test_independent_grid_recipe_reconstructs_edges_and_world_fibre(tmp_path):
             }
         )
     )
-    fixed = np.where(ct == 0, 0.0, np.nan)
+    fixed = np.full(shape, np.nan)
+    fixed[:, 0, :] = 0
     values, _ = solve_field(gradient, weights, spacing, fixed=fixed, dtype="float64", device="cpu", rtol=1e-12)
     np.save(field, values)
 

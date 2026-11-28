@@ -458,6 +458,9 @@ def main():
     record_field_accuracy(info, solver_options, step)
     (a.output / "solver.json").write_text(json.dumps(info, indent=2))
     save_field(a.output / "coarse.npy", field, {**meta, "whole_reference": config}, info, step)
+    from field_certification import certify_configured
+
+    certify_configured(dataset, a.output, ["coarse.npy"], key="whole_certificate_plan")
     np.save(a.output / "outer_anchor_mask.npy", np.isfinite(fixed))
     (a.output / "DONE").write_text("Globally gauged coarse field saved; physical validation required.\n")
     print(info, flush=True)

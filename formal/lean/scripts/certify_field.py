@@ -15,6 +15,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
+from certificate_chunks import frozen_rows, owner_problems
 from certificate_inputs import grid_rows, node, rational, sha256, unique_keys
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -120,7 +121,9 @@ def minimizing_witness(size, anchors, rows):
     return out
 
 
-def certificate(spec, array, budget, witness, field_limit=None, optimum=None, legacy=False, residual=False):
+def certificate(
+    spec, array, budget, witness, field_limit=None, optimum=None, legacy=False, residual=False, *, allow_empty=False
+):
     dims = spec["shape_zyx"]
     if not isinstance(dims, list) or len(dims) != 3 or any(type(d) is not int or d <= 0 for d in dims):
         raise ValueError("expected three positive ZYX dimensions")
@@ -168,7 +171,7 @@ def certificate(spec, array, budget, witness, field_limit=None, optimum=None, le
                 for i, c in right.items():
                     delta[i] = delta.get(i, 0) - c
                 rows.append(({i: c for i, c in sorted(delta.items()) if c}, lt - rt, lw * rw / mass))
-    if not any(c and w for c, _, w in rows) and len(anchors) != size:
+    if not allow_empty and not any(c and w for c, _, w in rows) and len(anchors) != size:
         raise ValueError("unconstrained volume without positive observations")
     if set(spec) - {"shape_zyx", "anchors", "observations", "sources"}:
         raise ValueError("unrecognized problem keys")
@@ -495,13 +498,15 @@ def request_options(raw, spec_bytes, optimum):
             raise ValueError("unknown verification property")
 
 
-def publish_certificate(path, field_path, files):
+def publish_certificate(path, field_path, files, attachments=()):
     """Publish a complete bundle once, without replacing an earlier certificate."""
     with tempfile.TemporaryDirectory(dir=path.parent) as staging:
         candidate = Path(staging) / "certificate.zip"
         with candidate.open("wb") as stream:
             with ZipFile(stream, "w", compression=ZIP_DEFLATED) as bundle:
                 bundle.write(field_path, "field.npy")
+                for name, source in attachments:
+                    bundle.write(source, name)
                 for name, payload in files.items():
                     bundle.writestr(name, payload)
             stream.flush()
@@ -527,7 +532,10 @@ def main(argv=None):
     parser.add_argument(
         "--publish", type=Path, help="atomically publish the verified field, proof and receipt as a ZIP"
     )
+    parser.add_argument("--block-nodes", type=int, help="maximum owned nodes in each exact quadratic proof")
     args = parser.parse_args(argv)
+    if args.block_nodes is not None and (args.block_nodes < 1 or args.proof or not args.request):
+        parser.error("--block-nodes requires a positive size and independent request and cannot write a single proof")
     if args.publish and not args.request_sha256:
         parser.error("publishing requires an independently pinned request digest")
     if (args.request and (args.budget is not None or args.witness)) or (
@@ -613,30 +621,77 @@ def verify(args, work):
         w = args.witness.read_bytes()
         witness = json.loads(w)
         receipt["witness_sha256"] = hashlib.sha256(w).hexdigest()
-    script = work / "Field.lean"
-    if receipt.get("property") == "arrival_max_error":
-        proof = arrival_certificate(spec, array, field_limit).encode()
-    elif receipt.get("property") == "robust_energy_gap":
-        proof = robust_certificate(spec, array, field_limit, optimum).encode()
-    else:
-        proof = certificate(
-            spec,
-            array,
-            args.budget,
-            witness,
-            field_limit,
-            optimum,
-            legacy=legacy,
-            residual=receipt.get("property") == "residual_max_error_turns",
-        ).encode()
-    script.write_bytes(proof)
-    receipt["proof_sha256"] = hashlib.sha256(proof).hexdigest()
-    if args.proof:
-        with args.proof.open("xb") as out:
-            out.write(proof)
-    run = subprocess.run(
-        ["lake", "env", "lean", "-DwarningAsError=true", str(script)], cwd=PROJECT, capture_output=True, text=True
+    attachments = []
+    proof = None
+    automatically_partition = (
+        array.size > 64
+        and receipt.get("property") == "exact_minimum"
+        and not args.proof
+        and not any("group" in row for row in spec.get("observations", ()))
     )
+    if args.block_nodes is not None or "rows_file" in spec or automatically_partition:
+        if args.proof is not None:
+            raise ValueError("row stream certificates produce an owner inventory instead of a single proof")
+        if receipt.get("property") != "exact_minimum":
+            raise ValueError("owner proofs currently require an exact-minimum request")
+        if set(spec) - {"shape_zyx", "anchors", "observations", "rows_file", "sources"}:
+            raise ValueError("unrecognized owner problem keys")
+        dims = spec["shape_zyx"]
+        if (
+            not isinstance(dims, list)
+            or len(dims) != 3
+            or any(type(n) is not int or n <= 0 for n in dims)
+            or list(array.shape) != dims
+        ):
+            raise ValueError("owner proofs require the complete declared ZYX volume")
+        block_nodes = args.block_nodes or 64
+        row_file = frozen_rows(spec["rows_file"], args.spec.parent, work) if "rows_file" in spec else None
+        proofs = work / "owners"
+        proofs.mkdir()
+        inventory = work / "owners.jsonl"
+        count = 0
+        with inventory.open("w") as listing:
+            for lo, hi, local, candidate in owner_problems(spec, array, work, block_nodes, source=row_file):
+                script = proofs / f"{lo:016d}.lean"
+                script.write_text(certificate(local, candidate, None, None, allow_empty=True))
+                run = subprocess.run(
+                    ["lake", "env", "lean", "-DwarningAsError=true", str(script)],
+                    cwd=PROJECT,
+                    capture_output=True,
+                    text=True,
+                )
+                if run.returncode:
+                    receipt["failed_owner"] = [lo, hi]
+                    break
+                listing.write(json.dumps({"lo": lo, "hi": hi, "sha256": sha256(script)}) + "\n")
+                count += 1
+        receipt.update(owner_count=count, block_nodes=block_nodes, proof_sha256=sha256(inventory))
+        attachments = [("owners.jsonl", inventory), *((f"owners/{p.name}", p) for p in sorted(proofs.iterdir()))]
+    else:
+        script = work / "Field.lean"
+        if receipt.get("property") == "arrival_max_error":
+            proof = arrival_certificate(spec, array, field_limit).encode()
+        elif receipt.get("property") == "robust_energy_gap":
+            proof = robust_certificate(spec, array, field_limit, optimum).encode()
+        else:
+            proof = certificate(
+                spec,
+                array,
+                args.budget,
+                witness,
+                field_limit,
+                optimum,
+                legacy=legacy,
+                residual=receipt.get("property") == "residual_max_error_turns",
+            ).encode()
+        script.write_bytes(proof)
+        receipt["proof_sha256"] = hashlib.sha256(proof).hexdigest()
+        if args.proof:
+            with args.proof.open("xb") as out:
+                out.write(proof)
+        run = subprocess.run(
+            ["lake", "env", "lean", "-DwarningAsError=true", str(script)], cwd=PROJECT, capture_output=True, text=True
+        )
     receipt.update(
         certified=run.returncode == 0,
         verdict="certified" if run.returncode == 0 else "inconclusive",
@@ -648,16 +703,17 @@ def verify(args, work):
         files = {
             "request.json": request,
             "problem.json": raw,
-            "certificate.lean": proof,
             "receipt.json": json.dumps(receipt, indent=2).encode(),
         }
+        if proof is not None:
+            files["certificate.lean"] = proof
         if args.optimum:
             files["witness.json"] = raw_optimum
         if checkpoint is not None:
             files["checkpoint.json"] = checkpoint
         if raw_metadata is not None:
             files["field-metadata.json"] = raw_metadata
-        publish_certificate(args.publish, field_path, files)
+        publish_certificate(args.publish, field_path, files, attachments)
     print(json.dumps(receipt, indent=2))
     return int(run.returncode != 0)
 

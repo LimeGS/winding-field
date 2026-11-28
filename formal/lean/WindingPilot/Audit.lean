@@ -1,3 +1,4 @@
+import WindingPilot.Owned
 import WindingPilot.ResidualAccuracy
 import WindingPilot.Robust
 import WindingPilot.Arrival
@@ -266,3 +267,4 @@ import WindingPilot.DualBound
 #print axioms WindingPilot.ResidualAccuracy.slack_scale
 #print axioms WindingPilot.ResidualAccuracy.enclosure
 #print axioms WindingPilot.ResidualAccuracy.sound
+#print axioms WindingPilot.Owned.minimum_of_owned

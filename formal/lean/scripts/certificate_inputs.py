@@ -181,12 +181,31 @@ def grid_rows(spec, directory, robust=False, legacy=False):
     anchors = []
     if "ct" in grid:
         ct = grid["ct"]
-        if set(ct) != {"volume", "black", "exterior_faces", "anchor"}:
+        base = {"volume", "black", "exterior_faces", "anchor"}
+        native = {"origin_xyz", "spacing_xyz"}
+        if set(ct) not in (base, base | native):
             raise ValueError("CT anchors require hash-bound intensities and explicit exterior faces")
         if legacy:
             raise ValueError("legacy uses its median gauge and does not support CT hard anchors")
         intensities = load_grid_operand(directory, ct["volume"], intensity=True)
-        if intensities.shape != shape:
+        if intensities.ndim != 3:
+            raise ValueError("CT must be a ZYX volume")
+        if native <= ct.keys():
+            ct_origin = [rational(v) for v in ct["origin_xyz"]]
+            ct_spacing = [rational(v) for v in ct["spacing_xyz"]]
+            if len(ct_origin) != 3 or len(ct_spacing) != 3 or any(h <= 0 for h in ct_spacing):
+                raise ValueError("invalid native CT origin or spacing")
+            ct_axes = []
+            for n, m, start, step, ref, pitch in zip(
+                reversed(shape), reversed(intensities.shape), origin, spacing, ct_origin, ct_spacing, strict=True
+            ):
+                coordinates = [(start + i * step - ref) / pitch for i in range(n)]
+                if any(not 0 <= index <= m - 1 for index in coordinates):
+                    raise ValueError("native CT does not cover the declared field nodes")
+                ct_axes.append([math.floor(index + Fraction(1, 2)) for index in coordinates])
+        elif intensities.shape == shape:
+            ct_axes = [range(n) for n in reversed(shape)]
+        else:
             raise ValueError("CT shape differs from declared nodal grid")
         faces = {axis + end: (2 - i, j) for i, axis in enumerate("xyz") for j, end in enumerate(("_min", "_max"))}
         exterior = ct["exterior_faces"]
@@ -197,8 +216,13 @@ def grid_rows(spec, directory, robust=False, legacy=False):
             if any(
                 point[axis] == (shape[axis] - 1 if last else 0) for axis, last in (faces[face] for face in exterior)
             ):
+                native_point = tuple(indices[i] for indices, i in zip(reversed(ct_axes), point, strict=True))
                 if (
-                    Fraction(int(intensities[point]) if intensities.dtype.kind in "iu" else float(intensities[point]))
+                    Fraction(
+                        int(intensities[native_point])
+                        if intensities.dtype.kind in "iu"
+                        else float(intensities[native_point])
+                    )
                     == black
                 ):
                     anchors.append([flat, fixed])

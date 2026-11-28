@@ -133,8 +133,13 @@ def test_public_runner_publishes_only_when_b5_request_checks(tmp_path):
             }
         )
     )
+    data["artifacts"]["certificate_plan"] = {
+        "path": str(plan),
+        "sha256": hashlib.sha256(plan.read_bytes()).hexdigest(),
+    }
+    config.write_text(json.dumps(data))
     output = tmp_path / "fields"
-    sealed = tmp_path / "certificates"
+    sealed = tmp_path / "fields.certificates"
     runner = Path(__file__).resolve().parents[3] / "tools/run_coherence.py"
     args = [
         sys.executable,
@@ -144,10 +149,6 @@ def test_public_runner_publishes_only_when_b5_request_checks(tmp_path):
         str(config),
         "--output",
         str(output),
-        "--certificate-plan",
-        str(plan),
-        "--certificate-output",
-        str(sealed),
     ]
     run = subprocess.run(args, capture_output=True, text=True, timeout=90)
     publication = json.loads((sealed / "CERTIFICATION.json").read_text())

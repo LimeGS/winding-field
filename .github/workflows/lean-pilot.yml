@@ -2,36 +2,8 @@ name: Lean numerical contracts
 
 on:
   pull_request:
-    paths:
-      - 'lean-verification/**'
-      - 'src/**'
-      - 'tools/run_coherence.py'
-      - 'benchmarks/winding/evaluate.py'
-      - 'tests/test_field_accuracy*.py'
-      - 'tests/test_fibre_selection.py'
-      - 'tests/test_coherence_pipeline.py'
-      - 'tests/test_block_coarse.py'
-      - 'tests/test_block_exterior_residual.py'
-      - 'tests/test_schwarz_restart_contract.py'
-      - 'benchmarks/winding/*schwarz*.py'
-      - 'pyproject.toml'
-      - '.github/workflows/lean-pilot.yml'
   push:
     branches: [main]
-    paths:
-      - 'lean-verification/**'
-      - 'src/**'
-      - 'tools/run_coherence.py'
-      - 'benchmarks/winding/evaluate.py'
-      - 'tests/test_field_accuracy*.py'
-      - 'tests/test_fibre_selection.py'
-      - 'tests/test_coherence_pipeline.py'
-      - 'tests/test_block_coarse.py'
-      - 'tests/test_block_exterior_residual.py'
-      - 'tests/test_schwarz_restart_contract.py'
-      - 'benchmarks/winding/*schwarz*.py'
-      - 'pyproject.toml'
-      - '.github/workflows/lean-pilot.yml'
   workflow_dispatch:
 
 permissions:
@@ -80,3 +52,18 @@ jobs:
         run: >-
           python benchmarks/winding/schwarz_precision.py --device cpu --warmups 1
           --repeats 1 --threads 1 --output "$RUNNER_TEMP/schwarz-precision.json"
+      - name: Certify an output from the installed wheel and sdist
+        shell: bash
+        run: |
+          python -m pip install 'build>=1.2,<2'
+          python -m build --outdir "$RUNNER_TEMP/winding-distributions"
+          for kind in wheel sdist; do
+            python -m venv --system-site-packages "$RUNNER_TEMP/winding-$kind"
+            verifier="$RUNNER_TEMP/winding-$kind/bin/python"
+            if [[ "$kind" == wheel ]]; then
+              "$verifier" -m pip install --no-deps --ignore-installed "$RUNNER_TEMP"/winding-distributions/*.whl
+            else
+              "$verifier" -m pip install --no-deps --ignore-installed "$RUNNER_TEMP"/winding-distributions/*.tar.gz
+            fi
+            (cd "$RUNNER_TEMP" && "$verifier" -I "$GITHUB_WORKSPACE/tools/smoke_installed_certification.py")
+          done

@@ -267,3 +267,19 @@ must include every required result for that runner and a failure blocks its
 success return. Outputs from a dataset without a plan remain numerical
 candidates. Raw solver APIs and the external CLI continue to require an
 independent request when obtaining a certificate.
+
+## Installed verifier
+
+The wheel and source distribution include the Lean project and Python
+checker. Install the numerical core with pip and make Elan's `lake`
+available on PATH. The pinned toolchain is in `lean-toolchain`; Elan may
+need to download it on first use.
+
+```sh
+python -m field_certification problem.json field.npy --request request.json
+```
+
+An installed verifier compiles its Lean sources in a writable temporary
+workspace. A runner using a configured certificate plan shares that build
+across all fields in the plan. The checkout workflow above can reuse a
+local Lake build.

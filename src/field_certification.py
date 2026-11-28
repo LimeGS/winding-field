@@ -2,14 +2,50 @@
 
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from dataset_config import artifact_path, sha256
 from field_store import atomic_json
 
 BASE = Path(__file__).resolve().parents[1]
+
+
+@contextmanager
+def verifier_script():
+    """Use a built checkout or compile the installed sources in a writable workspace."""
+    source = BASE / "lean-verification"
+    if (source / "scripts/certify_field.py").is_file():
+        yield source / "scripts/certify_field.py"
+        return
+    installed = Path(__file__).with_name("winding_field_verification")
+    if not (installed / "scripts/certify_field.py").is_file():
+        raise RuntimeError("Lean verifier sources are missing from this installation")
+    if shutil.which("lake") is None:
+        raise RuntimeError("Install Lean through Elan and put lake on PATH to certify fields")
+    with tempfile.TemporaryDirectory(prefix="winding-field-lean-") as temporary:
+        project = Path(temporary) / "verification"
+        shutil.copytree(installed, project, ignore=shutil.ignore_patterns("__pycache__", ".lake"))
+        run = subprocess.run(
+            ["lake", "--wfail", "build", "WindingPilot"], cwd=project, capture_output=True, text=True, check=False
+        )
+        if run.returncode:
+            raise RuntimeError("Lean verifier build failed:\n" + run.stdout + run.stderr)
+        yield project / "scripts/certify_field.py"
+
+
+def main():
+    """Expose the same checker from an installed numerical core."""
+    try:
+        with verifier_script() as script:
+            return subprocess.call([sys.executable, str(script), *sys.argv[1:]])
+    except RuntimeError as error:
+        print(error, file=sys.stderr)
+        return 2
 
 
 def certify_outputs(root, plan, destination, *, required=(), plan_digest=None):
@@ -42,7 +78,6 @@ def certify_outputs(root, plan, destination, *, required=(), plan_digest=None):
         names.add(name)
         cmd = [
             sys.executable,
-            str(BASE / "lean-verification/scripts/certify_field.py"),
             str((plan.parent / declaration["spec"]).resolve()),
             str(field),
             "--request",
@@ -58,14 +93,19 @@ def certify_outputs(root, plan, destination, *, required=(), plan_digest=None):
             cmd.extend(["--block-nodes", str(declaration["block_nodes"])])
         commands.append((produced, name, cmd))
 
-    destination.mkdir(exist_ok=False)
-    results = {}
-    for produced, name, cmd in commands:
-        proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
-        if proc.returncode == 0:
-            results[produced] = {"name": name, "sha256": sha256(destination / name), "receipt": json.loads(proc.stdout)}
-        else:
-            results[produced] = {"certified": False, "diagnostic": (proc.stdout + proc.stderr).strip()}
+    with verifier_script() as script:
+        destination.mkdir(exist_ok=False)
+        results = {}
+        for produced, name, cmd in commands:
+            proc = subprocess.run([cmd[0], str(script), *cmd[1:]], check=False, capture_output=True, text=True)
+            if proc.returncode == 0:
+                results[produced] = {
+                    "name": name,
+                    "sha256": sha256(destination / name),
+                    "receipt": json.loads(proc.stdout),
+                }
+            else:
+                results[produced] = {"certified": False, "diagnostic": (proc.stdout + proc.stderr).strip()}
     accepted = all("receipt" in result for result in results.values())
     atomic_json(destination / "CERTIFICATION.json", {"certified": accepted, "fields": results})
     return accepted
@@ -88,3 +128,7 @@ def certify_configured(dataset, root, required, *, key="certificate_plan", desti
         destination = root.with_name(root.name + ".certificates")
     if not certify_outputs(root, plan, destination, required=required, plan_digest=dataset["artifacts"][key]["sha256"]):
         raise ValueError("persisted field failed certification")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

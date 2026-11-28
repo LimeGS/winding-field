@@ -35,10 +35,10 @@ all = [
   "pytest-cov>=5,<8",
 ]
 
-# Research modules installed as flat py-modules; there is no distributable
-# package namespace, and the frozen evidence directories are never packaged.
+# The numerical core uses flat modules. The private proof package ships source resources.
 [tool.setuptools]
-package-dir = { "" = "src" }
+package-dir = { "" = "src", winding_field_verification = "lean-verification" }
+packages = ["winding_field_verification"]
 py-modules = [
   "anisotropic_reference",
   "block_solver",
@@ -70,6 +70,11 @@ py-modules = [
   "physical_grid",
   "sealed_predict",
   "whole_reference",
+]
+
+[tool.setuptools.package-data]
+winding_field_verification = [
+  "*.lean", "lean-toolchain", "lake-manifest.json", "WindingPilot/*.lean", "scripts/*.py",
 ]
 
 [tool.pytest.ini_options]

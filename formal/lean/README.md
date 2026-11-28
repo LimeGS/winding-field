@@ -1,6 +1,6 @@
 # Numerical contracts in Lean
 
-The Lean 4.19 project checks the fibre selector and four parts of the two-level Schwarz calculation. Each proof operates on exact arithmetic.
+The Lean 4.19 project checks the fibre selector, two-level Schwarz calculations and exact optimality certificates. Each proof operates on exact arithmetic.
 
 | Contract | What the kernel checks | Model |
 |---|---|---|
@@ -9,6 +9,8 @@ The Lean 4.19 project checks the fibre selector and four parts of the two-level 
 | Anchored residual and coarse right-hand side | Each owned free node has the global residual. Summing over the owners gives the projected right-hand side and the squared norm, including the fixed reference used across sweeps. | [Residual](WindingPilot/Residual.lean) |
 | Grouped consensus | Restricting a complete group preserves its centered residuals, local normal equations and energy when the exterior contributions are moved into the targets. | [Consensus](WindingPilot/Consensus.lean) |
 | Local and coarse energy steps | The guarded step applied to one committed direction has nonincreasing energy. The proof gives the interaction term for two directions taken from the same field. | [Energy](WindingPilot/Energy.lean) |
+| Exact optimality | A feasible rational field whose weighted normal equations vanish on the free nodes minimizes the affine least-squares objective over every feasible rational field. A positive-weight observation that distinguishes two candidates gives strict inequality. The result also covers complete consensus groups. | [Optimality](WindingPilot/Optimality.lean) |
+| Objective error budget | A feasible candidate, an equilibrated row witness and a rational budget yield a checkable upper bound on the candidate’s excess energy over every feasible rational field. | [Dual bound](WindingPilot/DualBound.lean) |
 
 ## Schwarz operator
 

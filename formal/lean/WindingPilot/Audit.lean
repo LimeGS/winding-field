@@ -5,6 +5,8 @@ import WindingPilot.Consensus
 import WindingPilot.Energy
 import WindingPilot.Schwarz
 import WindingPilot.GroupedEnergy
+import WindingPilot.Optimality
+import WindingPilot.DualBound
 
 -- Exhaustive inventory of every explicitly named theorem, including helpers.
 #print axioms WindingPilot.lowerBound_spec
@@ -197,3 +199,28 @@ import WindingPilot.GroupedEnergy
 #print axioms WindingPilot.GroupedEnergy.scaled_order
 #print axioms WindingPilot.GroupedEnergy.local_step_scale
 #print axioms WindingPilot.GroupedEnergy.coarse_step_scale
+#print axioms WindingPilot.Optimality.fixed_displacement_zero
+#print axioms WindingPilot.Optimality.response_displacement
+#print axioms WindingPilot.Optimality.weighted_normal_dot
+#print axioms WindingPilot.Optimality.feasible_normal_dot_zero
+#print axioms WindingPilot.Optimality.row_gap
+#print axioms WindingPilot.Optimality.objective_gap
+#print axioms WindingPilot.Optimality.stationary_gap
+#print axioms WindingPilot.Optimality.stationary_global_minimum
+#print axioms WindingPilot.Optimality.check_iff
+#print axioms WindingPilot.Optimality.check_certifies_global_minimum
+#print axioms WindingPilot.Optimality.curvature_pos_of_witness
+#print axioms WindingPilot.Optimality.stationary_strict_of_witness
+#print axioms WindingPilot.Optimality.objective_eq_energy
+#print axioms WindingPilot.Optimality.check_certifies_mixed_minimum
+#print axioms WindingPilot.DualBound.checkEquilibrium_iff
+#print axioms WindingPilot.DualBound.weightedSquare_nonneg
+#print axioms WindingPilot.DualBound.pairing_invariant
+#print axioms WindingPilot.DualBound.dual_invariant
+#print axioms WindingPilot.DualBound.square_row
+#print axioms WindingPilot.DualBound.exact_gap
+#print axioms WindingPilot.DualBound.dual_lower_bound
+#print axioms WindingPilot.DualBound.upper_bound
+#print axioms WindingPilot.DualBound.checkFeasible_iff
+#print axioms WindingPilot.DualBound.clear_budget
+#print axioms WindingPilot.DualBound.accepts_sound

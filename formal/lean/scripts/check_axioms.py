@@ -14,6 +14,8 @@ MODEL_NAMESPACES = {
     "WindingPilot.Energy",
     "WindingPilot.Schwarz",
     "WindingPilot.GroupedEnergy",
+    "WindingPilot.Optimality",
+    "WindingPilot.DualBound",
 }
 RECORD = re.compile(r"'([\w.']+)' (?:depends on axioms:\s*\[([^\]]*)\]|does not depend on any axioms)")
 

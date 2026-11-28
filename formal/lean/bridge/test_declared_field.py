@@ -283,7 +283,8 @@ def test_independent_grid_recipe_reconstructs_edges_and_world_fibre(tmp_path):
             }
         )
     )
-    values, _ = solve_field(gradient, weights, spacing, dtype="float64", device="cpu", rtol=1e-12)
+    fixed = np.where(ct == 0, 0.0, np.nan)
+    values, _ = solve_field(gradient, weights, spacing, fixed=fixed, dtype="float64", device="cpu", rtol=1e-12)
     np.save(field, values)
 
     def verify():
@@ -504,3 +505,62 @@ def test_afv_inventory_rejects_a_missing_selected_fibre_even_if_rehashed(tmp_pat
     grid["fibres"].pop()
     omitted = verify()
     assert omitted.returncode and "AFV fibre 2 has neither rows nor an explicit exclusion" in omitted.stderr
+
+
+def test_cli_merge_snapshot_binds_geometry_calibration_and_checkpoint(tmp_path):
+    from field_store import BlockStore
+
+    script = Path(__file__).resolve().parents[1] / "scripts/certify_field.py"
+    merge = tmp_path / "merge"
+    merge.mkdir()
+    shape = (1, 1, 2)
+    with BlockStore(merge / "field", shape, 2, {"schema": "winding-scroll-merge-v1"}) as store:
+        store.commit((0, 0, 0), np.array([[[0.0, 1.0]]]), {}, observed=np.ones(shape, bool))
+    checkpoint = merge / "field/CHECKPOINT.json"
+    field_meta = merge / "FIELD.json"
+    geometry = {"origin_xyz": [12, 0, 0], "spacing_xyz": [1, 2, 3], "frame": "synthetic", "voxel_um": 1}
+    metadata = {
+        "geometry": {**geometry, "shape_zyx": shape, "sheet_step": 2},
+        "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+        "missing_tiles": [],
+    }
+    field_meta.write_text(json.dumps(metadata))
+    spec, request = (tmp_path / name for name in ("spec.json", "request.json"))
+    spec.write_text(
+        json.dumps(
+            {
+                "shape_zyx": shape,
+                "geometry": geometry,
+                "anchors": [[0, 0]],
+                "observations": [{"terms": [[0, -1], [1, 1]], "target": 1, "weight": 1}],
+            }
+        )
+    )
+    requested = {
+        "version": 1,
+        "property": "max_error_turns",
+        "tolerance": 0,
+        "raw_units_per_turn": 2,
+        "spec_sha256": hashlib.sha256(spec.read_bytes()).hexdigest(),
+    }
+
+    def verify():
+        request.write_text(json.dumps(requested))
+        return subprocess.run(
+            [sys.executable, str(script), str(spec), str(merge), "--request", str(request)],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+
+    run = verify()
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert json.loads(run.stdout)["field_metadata_sha256"] == hashlib.sha256(field_meta.read_bytes()).hexdigest()
+    requested["raw_units_per_turn"] = 1
+    run = verify()
+    assert run.returncode and "calibration differs" in run.stderr
+    requested["raw_units_per_turn"] = 2
+    metadata["missing_tiles"] = ["tile"]
+    field_meta.write_text(json.dumps(metadata))
+    run = verify()
+    assert run.returncode and "missing tiles" in run.stderr

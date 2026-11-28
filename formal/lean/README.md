@@ -234,3 +234,11 @@ The checker derives hard rows exactly where the declared face is black.
 The CT must already be sampled on the nodal grid. Raw CT registration,
 prediction generation, and availability of remote or sharded volumes
 remain outside this input format.
+
+The field argument can point at the CLI's published merge directory
+(`FIELD.json` and `field/CHECKPOINT.json`). Supply `geometry` in the
+independent specification with `frame`, `origin_xyz`, `spacing_xyz`, and
+`voxel_um`. The verifier binds the published frame, shape, checkpoint
+digest and any requested turns calibration. A reported missing tile
+prevents global certification. Invoke this check after the CLI finishes
+the merge.

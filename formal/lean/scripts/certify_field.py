@@ -35,12 +35,14 @@ def field_literal(values):
     return f"⟨fun i => ({lean_list(numbers)} : List Int)[i]?.getD 0, {denominator}, by decide⟩"
 
 
-def checkpoint_field(root, destination):
+def checkpoint_field(root, destination, expected_digest=None):
     """Read the same decoded numbers as BlockStore while holding its writer lease."""
     from field_store import BlockStore
 
     manifest_path = root / "CHECKPOINT.json"
     raw = manifest_path.read_bytes()
+    if expected_digest is not None and hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise ValueError("checkpoint digest differs from the published field metadata")
     manifest = json.loads(raw, object_pairs_hook=unique_keys)
     shape, chunk = manifest["shape"], manifest["chunk"]
     with BlockStore(root, shape, chunk, manifest["identity"], resume=True) as store:
@@ -57,6 +59,28 @@ def checkpoint_field(root, destination):
             field[core] = store.read(lo, hi)
         field.flush()
     return raw
+
+
+def published_geometry(spec, metadata):
+    """Bind the numerical request to the frame actually published by the CLI."""
+    geometry = metadata["geometry"]
+    declared = spec.get("geometry")
+    if not isinstance(declared, dict) or set(declared) != {"frame", "origin_xyz", "spacing_xyz", "voxel_um"}:
+        raise ValueError("CLI field verification needs a declared frame, origin, spacing and voxel size")
+    if geometry["shape_zyx"] != spec["shape_zyx"] or declared["frame"] != geometry["frame"]:
+        raise ValueError("published CLI field shape or frame differs from request")
+    for key in ("origin_xyz", "spacing_xyz"):
+        values = [rational(v) for v in declared[key]]
+        if len(values) != 3 or values != geometry[key]:
+            raise ValueError(f"published CLI field {key} differs from request")
+        if "grid" in spec:
+            grid_values = [rational(v) for v in spec["grid"].get(key, [0, 0, 0])]
+            if values != grid_values:
+                raise ValueError(f"published CLI field {key} differs from the observation grid")
+    if rational(declared["voxel_um"]) != geometry["voxel_um"]:
+        raise ValueError("published CLI field voxel size differs from request")
+    if metadata.get("missing_tiles"):
+        raise ValueError("cannot certify a global CLI field with missing tiles")
 
 
 def minimizing_witness(size, anchors, rows):
@@ -526,8 +550,22 @@ def verify(args, work):
     receipt = {"spec_sha256": hashlib.sha256(raw).hexdigest()}
     field_path = work / "field.npy"
     checkpoint = None
+    metadata = None
+    raw_metadata = None
     if args.field.is_dir():
-        checkpoint = checkpoint_field(args.field, field_path)
+        source = args.field
+        expected = None
+        if (source / "FIELD.json").is_file():
+            raw_metadata = (source / "FIELD.json").read_bytes()
+            metadata = json.loads(raw_metadata, object_pairs_hook=unique_keys, parse_float=Fraction)
+            published_geometry(spec, metadata)
+            spec = {k: v for k, v in spec.items() if k != "geometry"}
+            source = source / "field"
+            expected = metadata["checkpoint_sha256"]
+            if not isinstance(expected, str):
+                raise ValueError("published CLI field requires a checkpoint digest")
+            receipt["field_metadata_sha256"] = hashlib.sha256(raw_metadata).hexdigest()
+        checkpoint = checkpoint_field(source, field_path, expected)
         receipt["checkpoint_sha256"] = hashlib.sha256(checkpoint).hexdigest()
     else:
         shutil.copyfile(args.field, field_path)
@@ -547,6 +585,10 @@ def verify(args, work):
         if args.request_sha256 is not None and args.request_sha256 != digest:
             raise ValueError("verification request digest differs")
         field_limit = request_options(request, raw, optimum)
+        if metadata is not None:
+            calibration = json.loads(request).get("raw_units_per_turn")
+            if calibration is not None and rational(calibration) != metadata["geometry"]["sheet_step"]:
+                raise ValueError("published CLI field calibration differs from request")
         receipt["request_sha256"] = digest
         receipt["property"] = json.loads(request)["property"]
         key = "requested_energy_budget" if receipt["property"] == "robust_energy_gap" else "field_budget_raw"
@@ -613,6 +655,8 @@ def verify(args, work):
             files["witness.json"] = raw_optimum
         if checkpoint is not None:
             files["checkpoint.json"] = checkpoint
+        if raw_metadata is not None:
+            files["field-metadata.json"] = raw_metadata
         publish_certificate(args.publish, field_path, files)
     print(json.dumps(receipt, indent=2))
     return int(run.returncode != 0)

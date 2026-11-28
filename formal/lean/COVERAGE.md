@@ -12,7 +12,7 @@ in [README.md](README.md).
 | B3-R and B4 | Energy-gap certificate checks joint optimality of weighted Huber with shared free centers and the squared lower hinge. | Production witness generation and nodewise robust error bounds. |
 | B5 | Bound on error for declared admissible rays admitting a finite minimizing witness. The same check identifies unreachable nodes. Public arrival runner can require the certificate. | Independent reconstruction of the full ray set from production geometry and certification of cyclic optima without a finite ranked witness. |
 | Standalone legacy | Signed index equations and lower-median gauge checked on its persisted values. | Integration by default into the legacy publisher and full dataset validation. |
-| Monolithic and tiled pilot | Shared independent specification checks produced NPY values after saving and assembly. | Certification invoked by the external CLI's production tile merger. |
+| Monolithic and tiled pilot | Shared independent specification checks produced NPY values after saving and assembly. The same tool accepts a published CLI merge directory after checking its pinned checkpoint and geometry. | The external CLI does not invoke the checker by default. |
 | Persisted Schwarz | Checkpoint manifest and each chunk read under a writer lease, canonical numeric snapshot decoded by chunk on disk, and the full field checked on small inputs. | Bounded-resource proof generation, compositional checking at production scale and GPU-host measurements. |
 
 A published package contains the exact numerical payload, request, proof and

@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Verify a winding-field (core solver) change end to end before committing or opening a PR. Compares the public API and solver outputs with the base branch as the oracle, runs the README examples, checks that a checkpoint written by the previous version resumes to identical bytes, and lists the REVIEW.md items the diff triggers. Use it for any change under src/, tools/ or examples/, before every commit you will push.
+description: Run the winding-field compatibility probes and examples against a baseline commit, inspect the step evidence, and review diff-triggered checklist items before pushing changes.
 ---
 
 # Verify
@@ -11,19 +11,26 @@ From the repository root, with the dev environment installed (`pip install -e ".
 python tools/verify.py
 ```
 
-Default baseline is `origin/main` (fetch it first); `--baseline <ref>` for another oracle,
-`--steps a,b` for a subset, `--out DIR` to keep work files. About 30 seconds. Receipt:
-`.verify/VERIFY.json`.
+The default baseline is `origin/main` (fetch it first). Use `--baseline <ref>`
+for a specific commit, `--steps a,b` for a subset, and a **fresh** `--out DIR`
+to retain work files. Read the receipt at `.verify/VERIFY.json`, or select a
+path with `--receipt`. Any failed step yields exit status 1. Warnings alone
+yield a successful exit, including when the baseline probe cannot run.
 
 ## Steps
 
-| Step | Proves | Typical failure |
+| Step | Evidence | Typical failure |
 |---|---|---|
 | `review` | Lists REVIEW.md items triggered by the diff (from the baseline's REVIEW.md) | — informational: check each listed item |
-| `api` | Every public function/class/parameter/default and `run_coherence` option of the baseline still exists unchanged | removed parameter (as `nonconvergence_policy` in 3556a4b), changed default |
-| `golden` | `solve_field` (ramp; all terms at default weights), block solves with and without caches/read workers, and the synthetic B2 build are byte-identical to the baseline | numerics changed by a refactor or optimization |
-| `e2e` | `examples/minimal_field.py`, `build_demo.py`, `benchmark_demo.py` run as in the README | broken public path |
-| `cross-version` | A block solve checkpointed mid-sweep by the baseline resumes with this version to the same bytes as an uninterrupted run, or is refused unchanged | checkpoint format or identity change |
+| `api` | Compares captured callable names, parameter names and defaults in the listed flat modules, and runner option names and choices. Checks removals against the approval file. Parameter order and kinds are outside this probe. | Removed parameter or changed default |
+| `golden` | Compares hashes on two solver problems, two block configurations and the synthetic B2 build, and the iteration count for the ramp. Checks changed keys against the approval file and requires parity between the two candidate block configurations. | Unexpected change to fixture outputs |
+| `e2e` | Runs the three checkout examples with the candidate source on the import path, checks their exit codes and records each final stdout line. | Example exits unsuccessfully |
+| `cross-version` | For one synthetic block case, compares resumed chunk hashes and completed-sweep history to an uninterrupted candidate run. On a refusal, checks that `CHECKPOINT.json` retained its bytes. | Changed manifest on refusal or unequal resumed results |
+
+Review the requested baseline, step statuses and exemptions in the receipt.
+CI normally runs the baseline's verifier and checklist against the candidate.
+The candidate supplies the approval file as well as the implementation,
+examples and fixtures. Installed-package and Lean checks run in separate CI jobs.
 
 ## When a step fails
 

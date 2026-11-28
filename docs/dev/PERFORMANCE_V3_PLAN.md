@@ -1,5 +1,8 @@
 # Solver performance v3 execution ledger
 
+This completed November 2026 plan records the experiment environment. The
+[results](PERFORMANCE_V3.md) give the measurements and their scope.
+
 Approved scope: A–E from the user specification, 2026-11-04.
 Core baseline: `9a7999f78bbf4e96e22229e09c497db2eb952767`.
 CLI committed baseline: `19b6662302df8ca3b8a6512692cdc9b5923fe864`.
@@ -35,7 +38,7 @@ remain authoritative. Ordinary callable constraints remain unprepared.
 
 Fresh external evidence root: `../../artifacts/perf-v3-20261104/`.
 The baseline is a source archive of the recorded core SHA, not a reverted checkout.
-Current interpreter: `.venv-perf-v2-cpu/bin/python`, Python 3.11.13, NumPy 2.2.6,
+Experiment interpreter: `.venv-perf-v2-cpu/bin/python`, Python 3.11.13, NumPy 2.2.6,
 SciPy 1.16.1, Torch 2.12.1; imported core verified against this checkout.
 Historical Linux decimals are not treated as local expected results.
 

@@ -32,8 +32,11 @@ three decimals.
 | 30–45 | 5,759 / 18,023 | 1.336 | 3.343 | 6.109 |
 
 **Interpretation:** drift grows with along-fibre distance, and substantial
-long-span errors remain. Statistics describe the covered pairs; unavailable
-pairs remain in the selected denominator. A constant field also has zero
+long-span errors remain. The 36.8% coverage uses selected pairs as its
+denominator. Median, p90 and p99 use only
+the covered pairs in each row. Comparing drift between two fields requires
+reporting each field's coverage and comparing errors on the same pair IDs.
+A constant field also has zero
 intrafibre drift, so this metric must be considered alongside separation and
 coverage.
 

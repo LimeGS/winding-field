@@ -2,11 +2,10 @@
 
 ## Reporting a vulnerability
 
-If private vulnerability reporting is enabled for this repository, report
-through GitHub's
-[Security Advisories](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability)
-for this repository, or by opening a minimal issue that asks for a private
-contact channel **without disclosing the details**.
+Ask for a private contact channel in a minimal [repository issue](https://github.com/LimeGS/winding-field/issues/new)
+and share the details privately with the maintainers. When GitHub offers
+**Report a vulnerability** on the repository's [security page](https://github.com/LimeGS/winding-field/security),
+you can use that private form directly.
 
 Please do not open a public issue containing an exploit, a credential, or
 real scroll data.

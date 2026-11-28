@@ -20,10 +20,12 @@ python tools/run_coherence.py global --config /path/to/my-scroll.json --output /
 ```
 
 Keep real data and run directories outside this checkout, and use a new output
-directory for each attempt. B2 is the default global method;
-`--stages B1 B2 B3 B3-R B4` selects existing variants. `--device` overrides the
-configured solver device. Nonconvergence returns a nonzero exit status and keeps
-failed numerical evidence; it does not publish a valid candidate NPY/sidecar.
+directory for each attempt. In `global` mode, B2 is the default. Use
+`--stages B1 B2 B3 B3-R B4` to select other signed stages and `--production`
+to include reserved fibres. Stage selection and the production override apply
+only to the global run. A failed signed solve stores `<stage>-FAILED.npy` for
+diagnosis and returns a nonzero exit status. Arrival and pilot modes have
+different publication and acceptance rules, described below.
 
 ## Coordinates and calibration
 
@@ -71,8 +73,9 @@ Each `sources` entry names a local NPY or a Zarr **array** path/URI, its world
 `frame`, `origin_xyz` and `spacing_xyz`. Choose the array/mip explicitly; there
 is no URL template or implicit power-of-two conversion. Local paths resolve
 relative to the configuration file. Arrays must be numeric ZYX volumes.
-Optional file `sha256` expectations are checked. Zarr observations retain hashes
-of the actual sampled crops rather than pretending to hash a remote dataset.
+Use `sha256` to pin a local source file. For directory-backed or remote
+Zarr arrays, omit the file digest. Observation receipts recorded by the
+producer can bind the native crops it read.
 
 CT reads from unsharded Zarr require a stored payload for each chunk sampled by
 default. Other Zarr sources can request this check with `"missing_chunks": "error"`.
@@ -97,8 +100,10 @@ The raw-observation route uses:
 
 `prediction.normal_encoding` supports:
 
-- `signed_xyz` with `orientation.mode="provided"`: three already oriented
-  channels, normalized before use.
+- `signed_xyz`: the loader interpolates all three channels and normalizes
+  the resulting nonzero vectors. Use `orientation.mode="provided"` for
+  already oriented inputs, or `"radial"` to apply the supplied centerline
+  prior to the sampled vectors.
 - `hemisphere_xy` with `orientation.mode="radial"`: the existing byte encoding
   `x=(nx-128)/127`, `y=(ny-128)/127`, positive reconstructed Z, followed by a
   supplied radial orientation prior. The decoder orients native directors before
@@ -115,23 +120,34 @@ the existing model interpolates a centerline along Z. This is an orientation
 prior, not physical sheet truth. Use supplied signed channels when that model
 does not fit the volume.
 
-`surface_scale` converts surface values to probabilities for local topology.
+`prediction.surface_scale` converts surface values to probabilities for local topology.
 The prior-seed visual probe selects positive prior pixels; provide a suitable
 foreground prior rather than assuming every nonzero soft score is paper.
 
 ## Anchors and reusable caches
 
-The generic solver uses a **numerical node-zero gauge** only when the prescribed
-values and positive-weight observations leave the constant field level
-undetermined. An absolute observation can determine that level. Exterior
-classification requires a supplied cache or declared exterior faces.
+The generic solver uses a prescribed value, positive reference penalty or
+recognized absolute observation to set the field level. Otherwise it pins
+node zero. The built-in constraint test discounts sums of coefficients that
+fall within its roundoff allowance. If a small nonzero sum is the only
+evidence for an absolute level, check the solver's `gauge` receipt. A
+`zero` gauge means that the field and its reported error bound assume the
+additional node-zero condition.
 
 If justified, `context.exterior_faces` lists selected grid faces (`x_min`,
 `x_max`, `y_min`, `y_max`, `z_min`, `z_max`) and `context.exterior_authority`
-records the evidence. Only black CT samples on those faces become zero anchors.
-`context.black_value` defaults to zero. The dedicated `whole_reference` and
-arrival-boundary routes require appropriate exterior evidence; interior air is
-not automatically an exterior seed.
+records the evidence. The raw global route pins a face node to zero when its
+nearest CT sample equals `context.black_value` (default zero). The sampler
+converts intensities to FP32 before this comparison. Typical 8-bit and
+16-bit integer CT codes are exact in FP32. For higher-precision CT, distinct
+codes can round to the same value. Check that the exterior code remains
+distinguishable or supply an independently prepared fixed mask to the
+cache-based global route.
+
+The standalone `whole_reference` route requires at least ten such distinct
+face nodes. The arrival routes additionally require observed air and finite
+fixed support on a declared face. A black CT sample classified as material
+by the surface threshold is excluded from arrival support and seeds.
 
 Alternatively, a `cache` object supplies four `{ "path": ..., "sha256": ... }`
 entries: `target`, `weights`, `fixed`, `metadata`. Target is `ZYX×3`; weights and
@@ -144,15 +160,35 @@ If a cache configuration also declares prediction/orientation settings or
 non-CT observation sources, those declarations must match the cache metadata's
 `observation_config`. Current observation producers write that binding. A legacy
 cache without it can be used with a cache-only configuration, but cannot silently
-override contradictory raw-source declarations. No raw-source reopen is needed
-to validate a bound cache.
+override contradictory declarations about those predictions. The cached global
+route takes anchors directly from `fixed`. Declaring a different CT source,
+black value or set of exterior faces does not recompute or cross-check cached
+anchors. Preserve the acquisition and boundary provenance with the cache.
 
 ## Construction settings and artifacts
 
-Supported solver settings are `device`, positive `rtol`, positive `field_atol_turns` and integer `maxiter`.
+Supported solver settings are `device`, positive `rtol`, positive `field_atol_turns` and positive integer `maxiter`. The `--device` option on the coherence runner overrides the dataset device for real-data modes.
 Set `solver.field_atol_turns` to require a conservative upper bound on the maximum algebraic error in the winding coordinate. The signed global, local and whole-reference routes multiply this value by the declared `sheet_step` to obtain the solver's raw-field tolerance. Receipts report the requested and achieved bound in turns. The bound concerns the discretized objective and its declared gauge or anchors. Physical sheet identification requires separate evidence.
 
-In coarse and continuous tile pilots the bound applies to the decoded assembled field on the global equations with fixed outer faces. Coarse, monolithic comparison and individual tile solves use their own residual criterion. The pilot checks the final global residual and the requested field bound in addition to its comparison gates. A failed assembled field can be retained with provisional status. The coarse pilot CLI accepts `--field-atol-turns` to override the dataset value.
+In coarse and continuous tile pilots the bound applies to the decoded assembled field on the global equations with fixed outer faces. Coarse, monolithic comparison and individual tile solves use their own residual criterion. The standalone coarse pilot accepts `--field-atol-turns` to override the dataset value.
+
+For `tools/run_coherence.py continuous-pilot`, inspect `pilot/receipt.json`.
+Require both `status == "PASS"` for the comparison gates and
+`global_converged == true` for the assembled field's residual and any
+requested error budget. Without a field budget the comparison gates can
+pass while the global residual exceeds tolerance. Conversely, the runner
+uses only `global_residual_converged` for its top-level case flag, so exit
+zero is possible even when the requested field bound fails. In that case
+`pilot/assembled.npy` can still exist with a provisional `field_status`
+in its sidecar. The standalone `src/coarse_reference.py` uses the pilot's
+`status` as its exit criterion.
+
+After a continuous pilot, point `RUN` at its output directory. This check
+exits successfully only when the receipt records both results:
+
+```sh
+jq -e '.status == "PASS" and .global_converged == true' "$RUN/pilot/receipt.json"
+```
 
 With a field budget, the pilot evaluates the declared target, nodal weights, spacing and pair weight before any float32 solve conversion. External reference samples used as hard faces retain binary64 precision. If a stored face differs from its prescribed value, the receipt reports `max_anchor_error` in raw field units and leaves the field error bound unset.
 
@@ -174,8 +210,11 @@ raw nodal inputs retain their own applicable weight/cap settings.
 CG `rtol` and fibre-constraint settings; use `context.arrival_tolerance` for its
 absolute residual tolerance and `solver.maxiter` for the iteration budget.
 Local mode applies CG settings to its signed stages and the arrival tolerance
-to its unsigned stage. An arrival subcrop can use only declared exterior faces
-that are actually retained in that subcrop.
+to its unsigned stage. B5 stops when the reachable set stabilizes and the
+maximum absolute Bellman update is within tolerance. The check uses the
+internal iterate before the FP32 output cast. Read the solver's `converged`
+flag even when `arrival.npy` or `B5.npy` is present. The local B5 subcrop
+uses only the parent exterior faces that it retains.
 
 Optional `artifacts` entries use `path`, optional `sha256`, and optionally a
 matching world `frame`. The coherence runner consumes `split`, `reference_field`,
@@ -220,7 +259,10 @@ field outputs. The plan maps paths relative to the run directory (such as
 `B2.npy`) to independent specifications and hash-pinned requests. Successful
 certificates and the `CERTIFICATION.json` summary are written to a sibling
 directory with the suffix `.certificates`. Rejected fields can remain on disk
-for diagnosis and the runner returns failure.
+for diagnosis and the runner returns failure. On the coherence runner,
+explicit `--certificate-plan` and `--certificate-output` arguments override
+the configured plan and can select a subset. If every requested field must
+be checked, use the pinned dataset plan without that override.
 
 The standalone keys are `whole_certificate_plan` for the whole reference,
 `pilot_certificate_plan` for the continuous tile pilot, `legacy_certificate_plan`
@@ -238,7 +280,8 @@ holdout and is not replaced with fabricated references.
 
 Surface probe/export/atlas tools now live exclusively in winding-field-cli.
 They consume this same dataset configuration; `context.surface` remains opaque
-to the core. See the [CLI surface tool guide](https://github.com/LimeGS/winding-field-cli/blob/main/docs/SURFACE_TOOLS.md)
+to the core's numerical routines. Its configuration schema checks the allowed
+setting names. See the [CLI surface tool guide](https://github.com/LimeGS/winding-field-cli/blob/main/docs/SURFACE_TOOLS.md)
 for configured CT/prior sampling, frozen seeds, TIFXYZ geometry and optional patch evaluation.
 
 ## Migrating older commands

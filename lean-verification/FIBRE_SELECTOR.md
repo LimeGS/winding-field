@@ -25,7 +25,9 @@ The reference constructs the dense filtered triangle independently. The theorem
 covers repetitions, arbitrary rank order and invalid ranks. Each invalid rank
 retains its position with a missing result. With the sampling policy used in the
 core, the model returns all pairs when the population is at most eight. For a
-larger population, it returns the eight distinct ranks supplied by the caller.
+larger population, the caller supplies eight valid, distinct ranks in increasing
+order. The selector returns the eight corresponding pairs. The Python caller
+draws those ranks without replacement and sorts them.
 
 ## Checking the implementation
 

@@ -10,8 +10,9 @@ final true residual are unchanged. PCG output, residual, preconditioned residual
 search direction and stencil scratch buffers are reused; arithmetic is not fused.
 Returned fields never alias these work buffers. PreparedField is single-caller.
 
-`solve_blocks(..., prepared_cache_bytes=0)` optionally retains a stable first-fit
-subset of block workspaces. `prepared_cache_stats` reports budget, hits/builds and
+The default `solve_blocks(..., prepared_cache_bytes=0)` disables reuse between
+visits. A positive budget can retain a stable first-fit subset of block
+workspaces. `prepared_cache_stats` reports budget, hits/builds and
 peak retained bytes/entries. Current retained entries are zero on exit. Budgets
 account conservatively for backing CPU/device storage, not allocator reservation,
 transient assembly or peak process memory. Cache state is never persisted and the

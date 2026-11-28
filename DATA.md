@@ -14,8 +14,9 @@ path and SHA-256. Preserve its frozen population, calibration and original
 receipts. Store new output directories and their manifests with the data bundle;
 do not overwrite a previous run or regenerate its hashes to hide a mismatch.
 
-Research history, exploratory reports and prior release snapshots are maintained
-outside the public source tree. They are not installation dependencies.
+The [results page](docs/RESULTS.md) and [developer notes](docs/dev/README.md)
+summarize selected measurements. The corresponding run directories and
+frozen scientific inputs are kept separately.
 
 ## Public AFV sources
 

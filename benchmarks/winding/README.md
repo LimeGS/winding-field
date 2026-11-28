@@ -37,7 +37,8 @@ python benchmarks/winding/evaluate.py \
   --output "$NEW_RUN"
 ```
 
-For a masked candidate, add `--support "$SUPPORT"`. Its expected file SHA-256
+For a masked candidate, add `--support "$SUPPORT"` with a boolean NPY of
+the same shape as the field. Its expected file SHA-256
 must be in metadata (`support_sha256`) or supplied with
 `--support-sha256 "$SUPPORT_SHA256"`, taken from a trusted producer receipt.
 Metadata may alternatively bind C-order array bytes with `support_array_sha256`.
@@ -81,7 +82,8 @@ and `split_assignment_sha256` (the validated split's semantic `manifest_sha256`)
 The evaluator checks that every contributing ID belongs to the case's training
 partition. For a production fit, a different split or a historical field lacking
 this provenance, the full-population tables remain available. The reserved
-tables are empty and the receipts explain why. An altered audit fails preflight.
+summary records `reserved: null` and the receipts explain why. When the
+evaluator uses a fit audit, a mismatch with its declared digest fails preflight.
 
 The case is supplied by the benchmark curator,
 independently of candidate scores. Changing its hashes/population creates a
@@ -90,8 +92,11 @@ different case, not another result on the same benchmark.
 Coordinates are converted by `world = native * scale_xyz + offset_xyz`.
 The plan's `native_voxel_mm` (scalar or XYZ vector) must agree with
 `scale_xyz * voxel_um / 1000`. There is no implicit `/4`, scan registry or fixed
-physical voxel size. The original arclength bins, trilinear interpolation and
-one candidate-grid-node outer margin remain unchanged. Different resolutions
+physical voxel size. Fibre-pair sampling uses trilinear interpolation with a
+one-node outer margin. With an explicit support mask it requires all eight
+stencil corners at each endpoint, even at an exact grid node. The human
+separation control uses a zero-node outer margin and checks support in its
+in-domain stencil. Different resolutions
 and support may change physical coverage and must be reported alongside errors.
 
 Older `winding-benchmark-case-v1` descriptors remain usable when explicit
@@ -108,7 +113,10 @@ preserving those identities; do not recreate a selection after seeing errors.
 
 ## Candidate contract
 
-The NPY must contain a numeric ZYX scalar volume. The JSON sidecar supplies
+Supply a real ZYX scalar NPY with at least three nodes per axis. Use
+FP32 or FP64 for floating-point candidates. Integer fields are converted to
+FP64 before scoring. The dtype check at preflight also accepts FP16, which
+SciPy's scoring interpolator rejects. The JSON sidecar supplies
 `field_sha256`, `frame`, `origin_xyz`, positive `spacing_xyz`, `shape_zyx`,
 `voxel_um`, and `step`. Frame/units/calibration must match the case; no score-based rescaling or
 offset fitting occurs. Version 2 requires the candidate to declare its unit. Nonfinite values are allowed only outside explicit support.
@@ -129,7 +137,10 @@ of producers. Numerical success never certifies physical sheet identity.
   Relative winding labels also produce a signed count and an ordering score.
   Ordering uses the label direction as supplied and excludes tied labels;
   magnitude accuracy remains comparable to historical tables.
-- `MANIFEST.json`: output-file hashes. Inputs are rehashed before success.
+- `MANIFEST.json`: hashes of the other output files. A preflight-only run
+  produces `PREFLIGHT.json` and the manifest. A full scoring run rehashes
+  registered inputs before publishing its summary. Keep inputs immutable
+  throughout either run.
 
 ## Optional CT/winding pictures
 
@@ -165,14 +176,14 @@ that hides this trade-off.
 - `test_*.py`: synthetic regressions for the public evaluator.
 
 The evaluator reuses solver-free helpers in `src/` (`common`, `patch_check`,
-`paris_pair_check`, `evaluation_split`, `physical_grid`). It accepts saved
+`paris_pair_check`, `evaluation_split`, `dataset_config`). It accepts saved
 predictions from any producer that satisfies the case's frame/units contract.
 The project's current producer runner is `tools/run_coherence.py`; generating
 fields and evaluating them remain separate operations.
 
 ## Schwarz numerical and physical measurements
 
-Run these from the core repository. Precision and throughput exercise the disk-backed solver directly. Each run writes a new JSON file with the configuration and measurements.
+Run these from the core repository. Precision and throughput exercise the disk-backed solver directly. They print JSON and optionally write it to a new file with `--output`.
 
 | Driver | Measurement |
 |---|---|
@@ -188,7 +199,7 @@ python benchmarks/winding/schwarz_precision.py --device cpu --output precision-c
 python benchmarks/winding/schwarz_precision.py --device cuda:0 --kernel eager --output precision-gpu.json
 ```
 
-For the route comparison, point `PYTHONPATH` to this checkout's `src` and the CLI checkout's `src` and install their numerical dependencies. The small-ROI experiment uses a manually staged pair of overlapping tiles and the CLI's field solve and overlap merge. `--cli-source-archive` optionally binds the two CLI source files to the ZIP containing their revision. Both drivers accept a prepared case with its CT metadata, frozen predictor maps and fibre database.
+For the CPU route comparison, point `PYTHONPATH` to this checkout's `src` and the CLI checkout's `src` and install their numerical dependencies. The small-ROI experiment uses a manually staged pair of overlapping tiles and the CLI's field solve and overlap merge. The SciPy reference independently assembles the linear system from the CLI's sampled grid inputs and selected pair endpoints. `--cli-source-archive` optionally binds the two CLI source files to the ZIP containing their revision. Both drivers require an ordinary isotropic prepared grid with room for two tiles. The holdout additionally requires the unindexed `bounded-streamlines-v1` curves table.
 
 ```sh
 python benchmarks/winding/compare_schwarz_tiles.py --prepared "$PREPARED" --output route-results --schwarz-sweeps 1 4 8
@@ -198,15 +209,19 @@ python benchmarks/winding/schwarz_trace_holdout.py --prepared "$PREPARED" --outp
 The route report's numerical gate requires coverage of at least 99% of
 expected nodes, a phase-aligned p95 absolute error of at most 0.01 turns,
 and a relative global free-node residual of at most 0.01. Its residual
-calculation requires a fully stored field. The report includes the raw field
-error and the residual after enforcing the reference anchor without a global
-shift. Local solves and an acceptable tile seam can leave the merged field
-far from the global equations. These gates describe this comparison driver.
+calculation requires a fully stored field and a positive reference RHS norm
+to pass. It shifts the field to match the reference anchor for the residual
+and subtracts the median difference on common covered nodes for the p95
+error. A constant offset can therefore pass all three thresholds. Use the
+reported raw RMSE and reference pin error when absolute field levels matter.
+Read `comparison.json` and check `pass_numerical` for each route. The driver
+can exit successfully after recording a failed criterion. A sweep budget or
+small tile seam alone cannot establish agreement with the global equations.
 For exact claims about a saved field, use an
 [independent certificate](../../lean-verification/README.md#certify-a-saved-field-against-independent-observations).
 
 The surface reference must use the same world frame and CT metadata checksum as the prepared data. Set its signed wrap levels and phase anchor independently of the two predictions. Each sample records a physical XYZ position, unit normal and measured half-gap. The summary retains uncovered samples in the all-sample coverage and half-gap rates. Automatically traced curves evaluate consistency with a predictor that also informed the solve. A physical sheet-identity result requires independent annotations.
 
-For the Paris4 CT case, [paris4_trace_case.py](paris4_trace_case.py) prepares the acquired CT crop, freezes the independent trace selection in its native frame, and scores the same supported level crossings across all configurations. Each command accepts a new output path.
+For the Paris4 CT case, [paris4_trace_case.py](paris4_trace_case.py) prepares the acquired CT crop, freezes the external trace selection in its native frame, and scores the same supported crossings across configurations. Each field uses its own level at the trace midpoint. The remaining vertices measure within-trace drift and nearest crossing distance along a CT-derived normal. Absolute wrap labels and annotated between-sheet gaps require separate evidence. Each command accepts a new output path.
 
 The optional end-to-end surface control runs the actual CLI solve and merge on a volume with known planes. With the CLI on the same import path, run `python -m pytest -q benchmarks/winding/cli_surface_check.py`. The core-only suite exercises the independent distances, coverage and gauge calculations separately.

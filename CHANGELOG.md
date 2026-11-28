@@ -9,7 +9,8 @@ versions follow the GitHub releases.
 - Exact grid samples use only contributing corners. AFV fibres validate block continuity.
   Hemisphere directors preserve off-seam components across crops. Both arrival routes
   honor CT/material conflicts and CT sources declare how missing chunks are interpreted.
-- Absolute observations determine the field offset. Solvers report residuals across
+- Absolute observations can determine the field offset when their response to
+  a constant shift is distinguishable from roundoff. Solvers report residuals across
   representable scales, robust fits use the Huber objective, and tile comparison receipts
   distinguish agreement from convergence of the assembled field.
 - Reserved geometry metrics check source identity, frame, observation support, fitted
@@ -18,14 +19,16 @@ versions follow the GitHub releases.
   prescribed anchors in the decoded field. Resume checks already committed anchors in
   older checkpoints before advancing.
 - The active local energy guard checks the core as decoded by the checkpoint codec.
-  Coupled blocks of one colour see the preceding accepted updates. Independent blocks
-  can still be solved in parallel.
+  A colour batch containing coupled cores runs sequentially against the latest
+  accepted updates. Opaque constraint providers are conservatively treated as
+  coupled. Batches known to be independent can still run in parallel.
 - Block solves read prescribed exterior fibre endpoints at their exact values, including
   before the owning block is first written. A pending coarse correction applies only to
   free nodes. Two-level Schwarz measures each residual against the same global reference
   norm and keeps that norm in the checkpoint. Runs with constraints and crops that leave
-  part of the volume outside must start a fresh run directory when upgrading from an
-  earlier solver. A previous checkpoint can still be used with its original version.
+  part of the volume outside must start a fresh run directory when upgrading from a
+  revision that predates this fix. A previous checkpoint can still be used with
+  its original version.
 
 ### Added
 - Optional field-error tolerances for supported quadratic and robust solves, in field units
@@ -58,9 +61,12 @@ removed helpers, see [migration](docs/MIGRATION.md).
   (default 0, unchanged).
 - `solve_blocks(coarse_factor=k)` (`field_block_coarse.py`): out-of-core two-level
   multiplicative Schwarz over the block sweeps; the factor is part of the run identity.
-- Coarse Schwarz uses a symmetric free-node operator, a diagonal support floor and
-  an energy-scaled step. Residual growth can trigger shortening of local core updates
-  and stop a diverging run.
+- The block solver accumulates its coarse residual over owned cores in a stable
+  order and solves the restricted coarse system in memory. By default it uses a
+  sparse direct factorization up to 20,000 active coarse unknowns and
+  AMG-preconditioned CG above that limit. Coarse Schwarz uses a symmetrized
+  operator, a diagonal support floor and an energy-scaled step. Residual growth
+  can trigger shortening of local core updates and stop a diverging run.
 - `solve_blocks(checkpoint="sweep")`: committed cores stay in memory and are published
   once per sweep; the default `"block"` is unchanged.
 - `field_memory.plan_memory`: picks a host-memory tier (`disk`, `field`, `all`) from the
@@ -75,13 +81,20 @@ removed helpers, see [migration](docs/MIGRATION.md).
   are unchanged. New optional extra `fused` (Triton; bundled with Linux CUDA PyTorch).
 
 ### Changed
-- AMG CPU setup uses multithreaded free-node assembly and coalescing. The
-  row-blocked Galerkin product releases completed coarse rows as it builds.
+- AMG CPU setup uses multithreaded free-node assembly and coalescing. Set
+  `threads=` on `assemble_free_operator` or `AMGPreconditioner` to control
+  assembly parallelism. The row-blocked Galerkin product releases completed
+  coarse rows as it builds. [Implementation and CPU measurements](https://github.com/LimeGS/winding-field/pull/26)
 - AMG setup builds the strong graph, matching, aggregation, prolongation and
   coarse operators in row blocks. It compacts each level and releases failed
-  device allocations before falling back to the host. In the recorded
-  synthetic 128³ setup measurement, peak device setup memory fell from about
-  86 to 30 bytes per fine nonzero. Matching ties resolve to the last entry.
+  device allocations before falling back to the host. On a GTX 1660, the
+  measured increase in peak allocated GPU memory during setup for a synthetic
+  128³ tile fell from 2.968 to 1.225 GiB (86.2 to 35.6 bytes per fine
+  nonzero). The 192³ tile reached 30.4 bytes per fine nonzero with the new
+  build. The comparison revision fell back to the host at that size. The
+  release measurements leave 416³–448³ peak VRAM and setup time on a
+  production GPU open. Matching ties resolve to the last entry.
+  [Benchmark conditions and results](https://github.com/LimeGS/winding-field/pull/28)
 - AMG Chebyshev smoother: the upper eigenvalue bound is min(scaled row-sum norm,
   1.3 x a 40-step power estimate). The old estimate could fall up to 23 % short and
   intermittently break CG; AMG results keep their accuracy.
@@ -113,13 +126,10 @@ removed helpers, see [migration](docs/MIGRATION.md).
 - Verification loop: `tools/verify.py` (public API, golden solver outputs, README
   examples, cross-version checkpoint resume against the base branch), `REVIEW.md`
   diff-triggered checklist; CI runs the base commit's verifier.
-
-## [1.5.4]
-
-### Added
 - Opt-in block-solver nonconvergence policy: `nonconvergence_policy="continue"`
   commits maxiter-exhausted local solves and reports `local_solves_converged`;
-  breakdowns always fail; default `fail` unchanged.
+  breakdowns always fail; default `fail` unchanged. The interim source version
+  was 1.5.4. This change shipped in the [1.6.0 release](https://github.com/LimeGS/winding-field/releases/tag/v1.6.0).
 
 ## [1.5.3] - 2026-11-18
 - Optional advisory observers.

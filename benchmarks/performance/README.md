@@ -1,16 +1,19 @@
 # CPU throughput harness
 
-This opt-in synthetic harness is separate from `examples/benchmark_demo.py`,
-which evaluates scientific quality. It never modifies the measured source tree.
+This opt-in harness measures CPU runtime on synthetic fixtures.
+The [offline evaluator demo](../../examples/benchmark_demo.py)
+exercises field scoring on a known synthetic ramp.
 Each run snapshots source and harness, starts one child per scenario and creates
 fresh checkpoint/mesh directories for every repetition. Existing output roots
 are rejected. Run baseline and candidate with the same Python environment.
+On macOS the harness records the CPU model by running
+`sysctl -n machdep.cpu.brand_string`. A sandbox that denies this query
+prevents the worker from writing its result.
 
 ```sh
-PY=.venv-perf-v2-cpu/bin/python
-# Choose a new external directory; no dataset downloads are needed.
-E=/absolute/path/to/new-performance-evidence
-mkdir "$E"
+# Use the active core Python environment for both versions.
+PY=python
+E=$(mktemp -d)
 mkdir "$E/baseline"
 git archive 8cfb1cb86ea95a220e97a6e8b7849899e361f12a src | tar -x -C "$E/baseline"
 "$PY" benchmarks/performance/run.py --source "$E/baseline" \
@@ -57,5 +60,15 @@ counterexamples, cache limits and unchanged numerical/artifact contracts.
 For consensus indices, spectral PCG, templates/gathers and durable I/O, use
 `v3.py` and [the v3 guide](../../docs/dev/PERFORMANCE_V3.md). It freezes both sources
 and the executed harness, balances variants, excludes validation/hashing from
-timed regions, and records separate diagnostics. Earlier v2 evidence below uses
+timed regions, and records separate diagnostics. The v2 results use
 the original harness and must not be pooled with these samples.
+
+## CUDA PCG timing
+
+[`pcg_bench.py`](pcg_bench.py) measures eager and fused PCG on a synthetic
+tile on one CUDA device with Triton available. The JSON contains separate
+kernel timings, measured solve times, actual iteration counts and peak
+allocated GPU memory. The byte counts used for effective bandwidth are
+estimates from the implementation. For an end-to-end disk-backed field with
+checkpoint I/O, use the
+[Schwarz throughput driver](../winding/README.md#schwarz-numerical-and-physical-measurements).

@@ -12,6 +12,7 @@ from numpy.typing import ArrayLike, NDArray
 from scipy.fft import dctn, dstn, idctn, idstn
 
 import field_kernels
+from field_accuracy import declared_float64, field_error_upper, outward_field_factor
 
 
 class _SpectralPreconditioner:
@@ -169,8 +170,177 @@ def _array(value, name, device, shape=None, allow_nan=False, *, dtype=torch.floa
 
 
 def _norm(value):
-    # Squaring small/large float32 residuals can falsely report zero/infinity.
-    return float(torch.linalg.vector_norm(value, dtype=torch.float64))
+    # Float32 squares fit in float64. For extreme float64 data even that reduction
+    # can under/overflow, so rescale before squaring (LAPACK's xLASSQ principle).
+    norm = float(torch.linalg.vector_norm(value, dtype=torch.float64))
+    if value.dtype != torch.float64 or 1e-145 < norm < math.inf:
+        return norm
+    peak = float(value.abs().amax())
+    if peak == 0 or not math.isfinite(peak):
+        return peak
+    return peak * float(torch.linalg.vector_norm(value / peak))
+
+
+def _pcg_dot(left, right):
+    """Return mantissa/exponent when an FP64 dot would overflow or underflow."""
+    left, right = left.reshape(-1), right.reshape(-1)
+    value = float(torch.dot(left, right))
+    if left.dtype != torch.float64 or 1e-290 <= abs(value) < math.inf:
+        return value, 0
+    a, b = float(left.abs().amax()), float(right.abs().amax())
+    if a == 0 or b == 0 or not math.isfinite(a) or not math.isfinite(b):
+        return value, 0
+    ma, ea = math.frexp(a)
+    mb, eb = math.frexp(b)
+    return float(torch.dot(left / a, right / b)) * ma * mb, ea + eb
+
+
+def _pcg_ratio(a, exp_a, b, exp_b):
+    if exp_a == exp_b:
+        return a / b
+    ma, ea = math.frexp(a)
+    mb, eb = math.frexp(b)
+    try:
+        return math.ldexp(ma / mb, ea + exp_a - eb - exp_b)
+    except OverflowError:
+        return math.inf
+
+
+def _flux_residual_norm(
+    operator,
+    target,
+    spacing,
+    field,
+    mask,
+    *,
+    reference=None,
+    reference_weight=0.0,
+    constraints=None,
+    extra=None,
+    constraint_residual=None,
+    roundoff=False,
+    nodal_weights=None,
+):
+    """Free residual of the returned field, summing FP64 edge misfits before divergence.
+
+    Unlike subtracting a large fixed-column contribution from the RHS, an exact
+    small edge increment remains observable even next to a large constant offset.
+    """
+    x = field.to(torch.float64)
+    residual = torch.zeros_like(x)
+    for axis, (lo, hi, w) in enumerate(operator.edges):
+        g = target[..., 2 - axis]
+        step = (0.5 * g[lo].double() + 0.5 * g[hi].double()) * spacing[2 - axis]
+        flux = (step - (x[hi] - x[lo])) * w
+        residual[lo] -= flux
+        residual[hi] += flux
+    if operator.pairs is not None:
+        p, q = operator.pairs
+        delta = operator.lam * (x.view(-1)[p] - x.view(-1)[q])
+        residual.view(-1).index_add_(0, p, -delta)
+        residual.view(-1).index_add_(0, q, delta)
+    if reference is not None:
+        residual += (reference.double() - x) * reference_weight
+    if constraint_residual is not None:
+        residual += constraint_residual.reshape_as(x)
+    elif constraints is not None:
+        from field_constraints import _QuadraticOperator
+
+        if type(extra) is _QuadraticOperator:
+            # A legacy device-only provider can still use our standard operator.
+            # Reuse a prepared float64 matrix, even on the optional accuracy path.
+            if extra.a.dtype != torch.float64 or extra.a.device != x.device:
+                extra = _QuadraticOperator(constraints, x.device, np.float64, layout="csr")
+        else:
+            try:
+                extra = _constraint_operator(constraints, x.device, torch.float64)
+            except TypeError as exc:
+                raise ValueError("a custom constraint must provide a float64 operator for the accuracy check") from exc
+        if hasattr(extra, "center_weight"):
+            misfit = extra.target - torch.sparse.mm(extra.a, x.reshape(-1, 1)).reshape(-1)
+            residual += torch.sparse.mm(extra.at, extra.center_weight(misfit).reshape(-1, 1)).reshape_as(x)
+        else:
+            residual += extra.rhs().reshape_as(x) - extra.matvec(x)
+    residual[mask] = 0
+    measured = _norm(residual)
+    if not roundoff:
+        return measured
+    if constraint_residual is not None:
+        return measured, math.inf
+    from field_accuracy import flux_norm_bounds
+
+    _, upper = flux_norm_bounds(
+        operator,
+        target,
+        spacing,
+        field,
+        mask,
+        reference=reference,
+        reference_weight=reference_weight,
+        constraints=constraints,
+        nodal_weights=nodal_weights,
+    )
+    return measured, upper
+
+
+def _field_error_factor(shape, free_count, min_weight, *, has_fixed, max_reference=0.0, min_reference=0.0):
+    """Bound ||e||∞ / ||r||₂ for a positive-edge grid with hard or soft pinning."""
+    if not free_count:
+        return 0.0
+    diameter = sum(n - 1 for n in shape)
+    # A path from any node to an anchor costs at most D / min_weight in resistance.
+    # With a soft anchor include its edge to ground in that same path.
+    resistance = diameter / min_weight
+    if not has_fixed:
+        if max_reference <= 0:
+            raise ValueError("a fixed node or reference penalty is required for the grid path bound")
+        resistance += 1.0 / max_reference
+    factor = resistance * math.sqrt(free_count)
+    # A uniform positive floor also gives lambda_min(A_FF) >= min_reference.
+    return min(factor, 1.0 / min_reference) if min_reference > 0 else factor
+
+
+def _representable_scalar(value, name, dtype):
+    """Narrow an enabled coefficient once; reject loss of the term or overflow."""
+    with np.errstate(under="ignore", over="ignore"):
+        cast = float(np.float32(value)) if dtype == torch.float32 else value
+    if not math.isfinite(cast) or (value > 0 and cast == 0):
+        raise ValueError(f"{name} is not representable in {dtype}")
+    return cast
+
+
+def _check_reference_cast(source, result):
+    """A positive nodal reference cannot disappear and silently change the gauge."""
+    if result.dtype != torch.float32:
+        return
+    if isinstance(source, torch.Tensor):
+        if source.dtype != torch.float64:
+            return
+        vanished = ((source != 0) & (result.to(source.device) == 0)).any()
+    else:
+        original = np.asarray(source)
+        if original.dtype.kind != "f" or original.dtype.itemsize <= 4:
+            return
+        vanished = np.any((original != 0) & (original.astype(np.float32) == 0))
+    if vanished:
+        raise ValueError("reference_weight contains a nonzero value not representable in torch.float32")
+
+
+def _anchors_constant(constraints, extra, weight):
+    # QuadraticConstraints knows the row sums before forming normal equations.
+    # Existing operator-only providers can establish the same condition via A·1.
+    declaration = getattr(constraints, "anchors_constant", None)
+    if declaration is not None and (not declaration or weight.dtype == torch.float64):
+        return bool(declaration)
+    # A narrowing cast can erase the signed row sum even if every individual
+    # nonzero coefficient survived (e.g. 1 and -1 + 1e-8 in float32).
+    response = extra.matvec(torch.ones_like(weight))
+    if not torch.isfinite(response).all():
+        raise ValueError("constraint response to a constant is nonfinite")
+    survives = bool(response.any())
+    if declaration and not survives:
+        raise ValueError("the absolute constraint gauge is not representable in the selected dtype")
+    return survives
 
 
 def _constraint_operator(constraints, device, dtype):
@@ -308,6 +478,7 @@ def solve_field(
     return_tensor: Literal[False] = False,
     preconditioner: Literal["jacobi", "spectral", "amg"] = "jacobi",
     kernel: Literal["eager", "fused"] = "eager",
+    field_atol: float | None = None,
 ) -> tuple[NDArray[np.float32], dict[str, Any]]: ...
 
 
@@ -332,6 +503,7 @@ def solve_field(
     return_tensor: Literal[False] = False,
     preconditioner: Literal["jacobi", "spectral", "amg"] = "jacobi",
     kernel: Literal["eager", "fused"] = "eager",
+    field_atol: float | None = None,
 ) -> tuple[NDArray[np.float64], dict[str, Any]]: ...
 
 
@@ -356,6 +528,7 @@ def solve_field(
     return_tensor: Literal[True],
     preconditioner: Literal["jacobi", "spectral", "amg"] = "jacobi",
     kernel: Literal["eager", "fused"] = "eager",
+    field_atol: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]: ...
 
 
@@ -380,6 +553,7 @@ def solve_field(
     return_tensor: bool = False,
     preconditioner: Literal["jacobi", "spectral", "amg"] = "jacobi",
     kernel: Literal["eager", "fused"] = "eager",
+    field_atol: float | None = None,
 ) -> tuple[NDArray[np.float32] | NDArray[np.float64] | torch.Tensor, dict[str, Any]]: ...
 
 
@@ -404,6 +578,7 @@ def solve_field(
     return_tensor: bool = False,
     preconditioner: Literal["jacobi", "spectral", "amg"] = "jacobi",
     kernel: Literal["eager", "fused"] = "eager",
+    field_atol: float | None = None,
 ) -> tuple[NDArray[np.float32] | NDArray[np.float64] | torch.Tensor, dict[str, Any]]:
     """Return a ZYX field and a JSON-compatible solver receipt (float32 by default).
 
@@ -417,7 +592,8 @@ def solve_field(
     fixed is ZYX, NaN at free nodes, finite at exact constraints (represented in
     the selected dtype). reference, when supplied, is finite everywhere; reference_weight
     is a finite nonnegative scalar or a ZYX array of nodal weights (zero disables
-    a node's penalty). Without effective anchors, node zero is pinned to zero.
+    a node's penalty). Positive absolute constraint rows can also fix the constant
+    mode. Without effective anchors, node zero is pinned to zero.
     No recentering is applied. Inputs are not mutated; tensors need no gradients.
     Array inputs accept NumPy arrays, nested sequences or PyTorch tensors;
     shapes, real values and finite ranges are validated at runtime.
@@ -428,6 +604,10 @@ def solve_field(
     breakdown or exhaustion returns converged=False with a reason; callers MUST
     gate publication on converged. Invalid inputs/overflow during assembly raise
     ValueError. An unrepresentable residual is reported as None, never JSON NaN.
+    field_atol optionally requires a bound on maximum algebraic error in field units,
+    using the final free residual and grid path resistance (see docs/METHOD.md).
+    Its independent CPU check uses the caller's original operands before iteration
+    dtype conversion. Exact hard-anchor agreement is separately required.
     elapsed_s includes transfers and setup; no files are written.
 
     Explicit dtype='float64' preserves float64 inputs/output and fixed values.
@@ -462,8 +642,23 @@ def solve_field(
         raise ValueError("kernel must be eager or fused")
     scalar = torch.float64 if dtype == "float64" else torch.float32
     array = partial(_array, dtype=scalar)
-    lam = _scalar(lam, "lam")
+    original_lam = lam
+    if field_atol is not None:
+        # Preserve the caller's operands before choosing the iteration dtype.
+        target_xyz = declared_float64(target_xyz, "target_xyz")
+        weights = declared_float64(weights, "weights")
+        spacing_xyz = declared_float64(spacing_xyz, "spacing_xyz")
+        reference_weight = declared_float64(reference_weight, "reference_weight")
+        if reference is not None:
+            reference = declared_float64(reference, "reference")
+        if fixed is not None:
+            fixed = declared_float64(fixed, "fixed")
+        original_lam = _scalar(declared_float64(lam, "lam"), "lam")
+        field_atol = _scalar(declared_float64(field_atol, "field_atol"), "field_atol", positive=True)
+    lam = _scalar(original_lam, "lam")
     rtol = _scalar(rtol, "rtol", positive=True)
+    if field_atol is not None:
+        field_atol = _scalar(field_atol, "field_atol", positive=True)
     if isinstance(maxiter, (bool, np.bool_)) or not isinstance(maxiter, (int, np.integer)) or maxiter < 0:
         raise ValueError("maxiter must be a nonnegative integer")
     target = array(target_xyz, "target_xyz", device)
@@ -474,8 +669,10 @@ def solve_field(
     rw = (
         array(reference_weight, "reference_weight", device, shape)
         if nodal
-        else _scalar(reference_weight, "reference_weight")
+        else _representable_scalar(_scalar(reference_weight, "reference_weight"), "reference_weight", scalar)
     )
+    if nodal:
+        _check_reference_cast(reference_weight, rw)
     if nodal and (rw < 0).any():
         raise ValueError("reference_weight must be nonnegative")
     has_reference = bool((rw > 0).any()) if nodal else rw > 0
@@ -504,6 +701,8 @@ def solve_field(
         ):
             raise ValueError("pairs must be an integer (M, 2) array")
         pairs_t = pairs_t.long()
+        if pairs_t.numel():
+            lam = _representable_scalar(lam, "lam", scalar)
         if ((pairs_t < 0) | (pairs_t >= weight.numel())).any():
             raise ValueError("pair indices are outside the flat ZYX field")
     if has_reference and reference is None:
@@ -515,19 +714,6 @@ def solve_field(
         f = array(fixed, "fixed", device, shape, allow_nan=True)
         mask = torch.isfinite(f)
         fixed_values[mask] = f[mask]
-    if mask.any():
-        gauge = dict(kind="fixed", count=int(mask.sum()))
-    elif has_reference:
-        gauge = (
-            dict(kind="reference", weighting="nodal", count=int((rw > 0).sum()))
-            if nodal
-            else dict(kind="reference", weight=rw)
-        )
-    else:
-        mask.view(-1)[0] = True
-        gauge = dict(kind="zero", flat_index=0, value=0.0)
-    x = torch.zeros_like(weight) if initial is None else array(initial, "initial", device, shape).clone()
-    x[mask] = 0
     if prepared is None:
         operator = _FieldOperator(weight, pairs_t, lam)
         extra = _constraint_operator(constraints, device, scalar)
@@ -538,6 +724,21 @@ def solve_field(
         operator, extra, b = prepared.bind(target, weight, spacing.tolist(), constraints)
     if extra is not None and len(extra.diagonal) != weight.numel():
         raise ValueError("continuous constraints do not match grid")
+    if mask.any():
+        gauge = dict(kind="fixed", count=int(mask.sum()))
+    elif has_reference:
+        gauge = (
+            dict(kind="reference", weighting="nodal", count=int((rw > 0).sum()))
+            if nodal
+            else dict(kind="reference", weight=rw)
+        )
+    elif extra is not None and _anchors_constant(constraints, extra, weight):
+        gauge = dict(kind="constraints")
+    else:
+        mask.view(-1)[0] = True
+        gauge = dict(kind="zero", flat_index=0, value=0.0)
+    x = torch.zeros_like(weight) if initial is None else array(initial, "initial", device, shape).clone()
+    x[mask] = 0
     if extra is not None:
         b += extra.rhs().reshape(shape)
     if has_reference:
@@ -557,6 +758,36 @@ def solve_field(
     if not torch.isfinite(b).all() or not torch.isfinite(diagonal).all() or (diagonal <= 0).any():
         raise ValueError("assembled system is not finite with a positive free diagonal")
     inverse = diagonal.reciprocal()
+    if preconditioner == "jacobi" and not torch.isfinite(inverse).all():
+        raise ValueError("Jacobi inverse diagonal is not representable; rescale the objective or use higher precision")
+    field_factor = None
+    if field_atol is not None:
+        # Take actual edge minima, including rounding in the arithmetic average.
+        min_edge = min((float(w.min()) for _, _, w in operator.edges if w.numel()), default=1.0)
+        if min_edge <= 0:
+            raise ValueError("field_atol requires positive representable grid edge weights")
+        # The exact arithmetic mean of the represented nodal weights is at
+        # least their minimum, including on grids whose stored edges rounded up.
+        min_edge = min(min_edge, float(np.min(np.asarray(weights))))
+        free_count = weight.numel() - int(mask.sum())
+        if gauge["kind"] == "constraints":
+            resistance = sum(n - 1 for n in shape) / min_edge
+            witness = getattr(constraints, "constant_anchor_resistance", None)
+            if witness is None:
+                raise ValueError("field_atol with a constraint-only gauge needs a constant_anchor_resistance witness")
+            field_factor = witness(resistance) * math.sqrt(free_count)
+        else:
+            field_factor = _field_error_factor(
+                shape,
+                free_count,
+                min_edge,
+                has_fixed=gauge["kind"] != "reference",
+                max_reference=float(np.max(np.asarray(reference_weight))),
+                min_reference=float(np.min(np.asarray(reference_weight))),
+            )
+        field_factor = outward_field_factor(field_factor)
+        if not math.isfinite(field_factor):
+            raise ValueError("field_atol path bound exceeds the floating-point range; rescale the objective")
     spectral = None
     if prepared is not None:
         spectral = prepared.bind_preconditioner(preconditioner, weight, mask, constraints)
@@ -599,13 +830,19 @@ def solve_field(
     if not math.isfinite(scale):
         raise ValueError("assembled RHS norm is not finite")
     scale = scale or 1.0
+    tolerance = rtol * scale
+    if field_factor and field_atol is not None:
+        tolerance = min(tolerance, field_atol / field_factor)
     torch.sub(b, matvec(x), out=r)
     if spectral is None:
         torch.mul(r, inverse, out=z)
     else:
         z.copy_(spectral.apply(r))
     p.copy_(z)
-    rz = float(torch.dot(r.view(-1), z.view(-1)))
+    rz, rz_exp = _pcg_dot(r, z)
+    if fused and rz_exp:
+        fused_fallback = "FP64 scalar products require exponent scaling"
+        fused = False
     if fused:
         assert fused_weight is not None
         iterations, reason = field_kernels.pcg(
@@ -624,8 +861,8 @@ def solve_field(
             preconditioner=spectral,
             eager_matvec=matvec,
             norm=_norm,
-            scale=scale,
-            rtol=rtol,
+            scale=1.0,
+            rtol=tolerance,
             maxiter=int(maxiter),
         )
     else:
@@ -638,23 +875,26 @@ def solve_field(
             if not math.isfinite(norm):
                 reason = "nonfinite_residual"
                 break
-            if norm <= rtol * scale:
+            if norm <= tolerance:
                 break
             matvec(p)
-            curvature = float(torch.dot(p.view(-1), ap.view(-1)))
+            curvature, curvature_exp = _pcg_dot(p, ap)
             if not math.isfinite(curvature) or not math.isfinite(rz):
                 reason = "nonfinite_curvature"
                 break
             if curvature <= 0 or rz <= 0:
                 reason = "nonpositive_curvature"
                 break
-            alpha = rz / curvature
+            alpha = _pcg_ratio(rz, rz_exp, curvature, curvature_exp)
+            if not math.isfinite(alpha):
+                reason = "nonfinite_curvature"
+                break
             x.add_(p, alpha=alpha)
             r.add_(ap, alpha=-alpha)
             iterations += 1
             # Recurrence residuals drift in float32: verify, and restart if needed.
             norm = _norm(r)
-            restart = norm <= rtol * scale
+            restart = norm <= tolerance
             if restart:
                 torch.sub(b, matvec(x), out=r)
                 norm = None
@@ -662,24 +902,31 @@ def solve_field(
                 torch.mul(r, inverse, out=z)
             else:
                 z.copy_(spectral.apply(r))
-            next_rz = float(torch.dot(r.view(-1), z.view(-1)))
+            next_rz, next_exp = _pcg_dot(r, z)
             if restart:
                 p.copy_(z)
             else:
-                p.mul_(next_rz / rz).add_(z)
-            rz = next_rz
+                beta = _pcg_ratio(next_rz, next_exp, rz, rz_exp)
+                if not math.isfinite(beta):
+                    reason = "nonfinite_curvature"
+                    break
+                p.mul_(beta).add_(z)
+            rz, rz_exp = next_rz, next_exp
     torch.sub(b, matvec(x), out=r)
-    residual = _norm(r) / scale
-    converged = math.isfinite(residual) and residual <= rtol
+    residual_norm = _norm(r)
+    residual = residual_norm / scale
+    converged = math.isfinite(residual) and residual_norm <= tolerance
     if not math.isfinite(residual):
         residual, reason = None, "nonfinite_residual"
     x[mask] = fixed_values[mask]
     field = x if return_tensor else x.cpu().numpy()
     info = dict(
         converged=converged,
+        convergence_criterion="residual" if field_atol is None else "residual_and_field_error_bound",
         iterations=iterations,
         relative_residual=residual,
-        elapsed_s=time.perf_counter() - start,
+        residual_norm=residual_norm if math.isfinite(residual_norm) else None,
+        residual_scale=scale,
         gauge=gauge,
         reason="converged" if converged else reason,
         dtype=dtype,
@@ -692,8 +939,46 @@ def solve_field(
             else dict(kind=spectral.kind, alpha=spectral.alpha)
         ),
     )
+    if field_atol is not None and field_factor is not None:
+        delivered = x.detach().to(device="cpu", dtype=torch.float64)
+        exact_mask = mask.cpu()
+        max_anchor_error = 0.0
+        if fixed is not None and gauge["kind"] == "fixed":
+            anchors = torch.as_tensor(np.asarray(fixed))[exact_mask]
+            max_anchor_error = float((delivered[exact_mask] - anchors).abs().max())
+        exact_weights = torch.as_tensor(np.asarray(weights))
+        if scalar == torch.float64 and x.device.type == "cpu":
+            exact_operator = operator
+        else:
+            exact_operator = _FieldOperator(exact_weights, None if pairs_t is None else pairs_t.cpu(), original_lam)
+        flux_norm, upper = _flux_residual_norm(
+            exact_operator,
+            torch.as_tensor(np.asarray(target_xyz)),
+            np.asarray(spacing_xyz).tolist(),
+            delivered,
+            exact_mask,
+            reference=torch.as_tensor(np.asarray(reference)) if has_reference else None,
+            reference_weight=torch.as_tensor(np.asarray(reference_weight)),
+            constraints=constraints,
+            extra=extra,
+            nodal_weights=exact_weights,
+            roundoff=True,
+        )
+        bound = field_error_upper(field_factor, upper)
+        info["field_atol"] = field_atol
+        info["max_anchor_error"] = max_anchor_error
+        # The homogeneous error estimate assumes the exact Dirichlet values.
+        # A mismatched anchor can also change free-node errors.
+        info["field_error_bound"] = bound if max_anchor_error == 0 and math.isfinite(bound) else None
+        info["field_residual_upper"] = upper if math.isfinite(upper) else None
+        info["field_residual_norm"] = flux_norm if math.isfinite(flux_norm) else None
+        if max_anchor_error != 0:
+            info.update(converged=False, reason="anchor_precision")
+        elif converged and (not math.isfinite(bound) or bound > field_atol):
+            info.update(converged=False, reason="field_accuracy")
     if kernel != "eager":
         info["kernel"] = field_kernels.KERNEL_VERSION if fused else "eager"
         if fused_fallback is not None:
             info["kernel_fallback"] = fused_fallback
+    info["elapsed_s"] = time.perf_counter() - start
     return field, info

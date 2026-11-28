@@ -6,9 +6,10 @@ import pytest
 from test_block_solver import case, state
 
 import block_solver
-from block_solver import _decoded_anchor_error, solve_blocks
+from block_solver import solve_blocks
 from constraint_templates import StencilConstraints
 from field_solver import PreparedField
+from field_store import BlockStore
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -23,12 +24,13 @@ def test_anchor_error_matches_full_core_codec(dtype, strided, offset, anchors):
     fixed = np.full(core.shape, np.nan)
     if anchors:
         fixed[::2, ::2, ::2] = core[::2, ::2, ::2] + 0.125
-    values = core.astype(np.float64, copy=False)
-    mean = values.mean()
-    restored = (values - mean).astype(np.float32).astype(np.float64) + mean
+    values = core.astype(np.float64)
     mask = np.isfinite(fixed)
-    expected = float(np.max(abs(restored[mask] - fixed[mask]), initial=0))
-    assert _decoded_anchor_error(core, fixed) == expected
+    values[mask] = fixed[mask]
+    delta, center, error = BlockStore._encode(values, mask)
+    restored = delta.astype(np.float64) + center
+    np.testing.assert_array_equal(restored[mask], fixed[mask])
+    assert error == np.max(abs(values - restored))
 
 
 @pytest.mark.parametrize("budget,expected_snapshots,skipped", [(4096, 4, 2), (8192, 2, 4)])

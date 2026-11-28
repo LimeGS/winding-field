@@ -171,7 +171,7 @@ def test_tampered_coarse_correction_is_rejected_on_resume(tmp_path):
 
     assert run(root, base, 8, halo=2, sweeps=2, coarse_factor=4, stop=stop)["status"] == "CHECKPOINTED_STOP"
     assert field(root)[1]["progress"]["coarse"]["stage"] == "apply"
-    np.save(root / "COARSE_CORRECTION.npy", np.zeros(5))
+    np.save(root / field(root)[1]["progress"]["coarse"]["correction_file"], np.zeros(5))
     with pytest.raises(ValueError, match="coarse correction"):
         run(root, base, 8, halo=2, sweeps=2, coarse_factor=4, resume=True)
 
@@ -209,7 +209,7 @@ def test_threaded_residual_pass_gives_the_same_bytes(tmp_path, pairs):
         values, meta = field(root)
         sweeps = [{k: v for k, v in s.items() if not k.endswith("_s")} for s in meta["progress"]["completed_sweeps"]]
         operator = hashlib.sha256((root / "COARSE_OPERATOR.npz").read_bytes()).hexdigest()
-        correction = hashlib.sha256((root / "COARSE_CORRECTION.npy").read_bytes()).hexdigest()
+        correction = hashlib.sha256((root / meta["progress"]["coarse"]["correction_file"]).read_bytes()).hexdigest()
         out[workers] = (values.tobytes(), json.dumps(sweeps, sort_keys=True), operator, correction)
     assert out[1] == out[3] == out[8]
 
@@ -353,15 +353,15 @@ def test_divergence_guard_stops_a_rising_residual(tmp_path, monkeypatch):
     base = problem(tmp_path)
     count = len(blocks(base["shape"], 8))
     calls = [0]
-    original = block_solver.block_residual
+    original = block_solver._current_residual
 
     def rising(*args):  # residual norms that grow 1.5x per sweep from the third sweep on
-        r, r0 = original(*args)
+        r = original(*args)
         sweep = calls[0] // count
         calls[0] += 1
-        return r * (1.5 ** max(sweep - 1, 0) * 1e3 if sweep >= 2 else 1.0), r0
+        return r * (1.5 ** max(sweep - 1, 0) * 1e3 if sweep >= 2 else 1.0)
 
-    monkeypatch.setattr(block_solver, "block_residual", rising)
+    monkeypatch.setattr(block_solver, "_current_residual", rising)
     with pytest.raises(RuntimeError, match="coarse Schwarz diverging: relative residual rose 2 sweeps"):
         run(tmp_path / "two", base, 8, halo=2, sweeps=8, coarse_factor=4, coarse_workers=1, local_step=False)
     meta = field(tmp_path / "two")[1]
@@ -374,15 +374,15 @@ def test_divergence_guard_can_be_disabled(tmp_path, monkeypatch):
     base = problem(tmp_path)
     count = len(blocks(base["shape"], 8))
     calls = [0]
-    original = block_solver.block_residual
+    original = block_solver._current_residual
 
     def rising(*args):
-        r, r0 = original(*args)
+        r = original(*args)
         sweep = calls[0] // count
         calls[0] += 1
-        return r * (1e3 * 1.5**sweep), r0
+        return r * (1e3 * 1.5**sweep)
 
-    monkeypatch.setattr(block_solver, "block_residual", rising)
+    monkeypatch.setattr(block_solver, "_current_residual", rising)
     result = run(
         tmp_path / "two", base, 8, halo=2, sweeps=4, coarse_factor=4, coarse_workers=1, coarse_divergence_sweeps=0
     )
@@ -444,15 +444,15 @@ def test_auto_local_step_turns_on_after_the_coarse_residual_rises(tmp_path, monk
     base = problem(tmp_path)
     count = len(blocks(base["shape"], 8))
     calls = [0]
-    original = block_solver.block_residual
+    original = block_solver._current_residual
 
     def rising(*args):  # coarse residual norms that grow from the third sweep on
-        r, r0 = original(*args)
+        r = original(*args)
         if any(frame.function == "energy_step" for frame in inspect.stack()[1:4]):
-            return r, r0
+            return r
         sweep = calls[0] // count
         calls[0] += 1
-        return r * (1e3 * 1.5**sweep if sweep >= 2 else 1.0), r0
+        return r * (1e3 * 1.5**sweep if sweep >= 2 else 1.0)
 
     falling = run(tmp_path / "falling", base, 8, halo=2, sweeps=3, coarse_factor=4, coarse_workers=1)
     plain = run(tmp_path / "plain", base, 8, halo=2, sweeps=3, coarse_factor=4, coarse_workers=1, local_step=False)
@@ -460,7 +460,87 @@ def test_auto_local_step_turns_on_after_the_coarse_residual_rises(tmp_path, monk
     np.testing.assert_array_equal(field(tmp_path / "falling")[0], field(tmp_path / "plain")[0])
     done = field(tmp_path / "falling")[1]["progress"]["completed_sweeps"]
     assert [s["local_step_active"] for s in done] == [False, False, False]
-    monkeypatch.setattr(block_solver, "block_residual", rising)
+    monkeypatch.setattr(block_solver, "_current_residual", rising)
     run(tmp_path / "rising", base, 8, halo=2, sweeps=4, coarse_factor=4, coarse_workers=1, coarse_divergence_sweeps=0)
     done = field(tmp_path / "rising")[1]["progress"]["completed_sweeps"]
     assert [s["local_step_active"] for s in done] == [False, False, True, True]
+
+
+def test_legacy_correction_checkpoint_resumes_and_migrates(tmp_path):
+    base = problem(tmp_path, pairs=False)
+    root = tmp_path / "legacy"
+
+    def stop():
+        progress = json.loads((root / "CHECKPOINT.json").read_text())["progress"]
+        return progress.get("next_block") == 1
+
+    assert run(root, base, 8, sweeps=2, coarse_factor=4, stop=stop)["status"] == "CHECKPOINTED_STOP"
+    manifest = json.loads((root / "CHECKPOINT.json").read_text())
+    state = manifest["progress"]["coarse"]
+    (root / state.pop("correction_file")).rename(root / "COARSE_CORRECTION.npy")
+    (root / "CHECKPOINT.json").write_text(json.dumps(manifest))
+    assert run(root, base, 8, sweeps=2, coarse_factor=4, resume=True)["status"] == "SWEEP_BUDGET_REACHED"
+    run(tmp_path / "straight", base, 8, sweeps=2, coarse_factor=4)
+    np.testing.assert_array_equal(field(root)[0], field(tmp_path / "straight")[0])
+    assert not (root / "COARSE_CORRECTION.npy").exists()
+    assert len(list(root.glob("COARSE_CORRECTION.*.npy"))) == 1
+
+
+@pytest.mark.parametrize("halo", [1, 2])
+def test_guard_serializes_only_colour_with_shared_energy_row(tmp_path, monkeypatch, halo):
+    # At frozen zero, each of three separated free nodes almost entirely fits
+    # the same target on its own. Adding all three would nearly quadruple its energy.
+    shape = (2, 2, 10)
+    free = np.zeros(shape, bool)
+    free[0, 0, [1, 5, 9]] = True
+    declared = np.where(free, np.nan, 0.0)
+    row = StencilConstraints([[1, 5, 9]], [[1, 1, 1]], shape, weights=1e6, targets=1)
+
+    def observations(lo, hi):
+        size = tuple(hi - lo)
+        return np.zeros((*size, 3), np.float32), np.ones(size, np.float32), np.ones(size, bool), {}
+
+    def energy(x):
+        return sum(np.sum(np.diff(x, axis=i) ** 2) for i in range(3)) + 1e6 * (x[free].sum() - 1) ** 2
+
+    values = np.zeros(shape)
+    history, guards = [], []
+    original = BlockStore.commit
+
+    def instrument(store, key, core, *args, **kwargs):
+        result = original(store, key, core, *args, **kwargs)
+        start = 2 * int(key[2])
+        values[:, :, start : start + 2] = store.read((0, 0, start), (2, 2, start + 2))
+        history.append(energy(values))
+        guards.append(args[0].get("local_energy_guard"))
+        return result
+
+    monkeypatch.setattr(BlockStore, "commit", instrument)
+    base = dict(
+        shape=shape,
+        identity={"case": "coupled-colour"},
+        load_observations=observations,
+        origin_xyz=[0] * 3,
+        spacing_xyz=[1] * 3,
+        fixed=lambda lo, hi: declared[tuple(slice(a, b) for a, b in zip(lo, hi))],
+        constraints=row,
+        checkpoint="sweep",
+        halo=halo,
+        colours=8,
+        local_workers=2,
+    )
+    grid = np.array([[[0, 1, 0, 1, 0]]])
+    assert row._coupled_batches(grid, 2) == {0}
+    disjoint = StencilConstraints([[1, 5], [7, 9]], [[1, -1], [1, -1]], shape, weights=[0, 1])
+    assert not disjoint._coupled_batches(grid, 2)
+    grouped = StencilConstraints([[1], [9]], [[1], [1]], shape, groups=[2, 2])
+    assert grouped._coupled_batches(grid, 2) == {0}
+    run(tmp_path / "frozen", base, 2, local_step=False)
+    assert history[2] > 3e6
+    values.fill(0)
+    history.clear()
+    guards.clear()
+    run(tmp_path / "guarded", base, 2, local_step=True)
+    assert np.max(np.diff([1e6, *history])) < 1e-7
+    assert history[-1] < 10
+    assert len(guards) == 5 and all(g["scope"] == "original_rows" and g["change_upper"] <= 0 for g in guards)

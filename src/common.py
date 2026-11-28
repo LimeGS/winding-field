@@ -46,6 +46,45 @@ def decode_lasagna_normals(nx, ny):
     return n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-9)
 
 
+def _afv_points(rows, point_count=None):
+    """Decode one complete ordered fibre, validating offsets and shared endpoints.
+
+    Older count-free tables may omit the shared endpoint and store contiguous
+    point offsets. A fibre must use the same convention throughout.
+    """
+    chunks = []
+    size = 0
+    shared = True if point_count is not None else None
+    for first, blob in rows:
+        if len(blob) % 24:
+            raise struct.error("AFV block must contain complete float64 XYZ triples")
+        points = np.frombuffer(blob, dtype="<f8").reshape(-1, 3)
+        if (
+            not len(points)
+            or type(first) is not int
+            or (point_count is not None and (len(points) < 2 or not np.isfinite(points).all()))
+        ):
+            raise ValueError("invalid AFV block")
+        if chunks and shared is None:
+            shared = first == size - 1
+        repeats = bool(chunks) and bool(shared)
+        if first != size - int(repeats):
+            raise ValueError("discontinuous AFV block offsets")
+        if repeats:
+            if len(points) < 2 or not np.array_equal(chunks[-1][-1], points[0]):
+                raise ValueError("discontinuous AFV block endpoints")
+            points = points[1:]
+        chunks.append(points)
+        size += len(points)
+    if not chunks or (point_count is not None and (type(point_count) is not int or size != point_count)):
+        raise ValueError("AFV fibre point count mismatch")
+    return np.concatenate(chunks)
+
+
+def _has_point_count(connection):
+    return any(col[1] == "point_count" for col in connection.execute("PRAGMA table_info(fibers)"))
+
+
 def load_fibers(db, bbox, min_pts=2, clip=True):
     """Fibre centrelines inside a native XYZ bbox: [(fiber_id, float64 points)].
 
@@ -61,15 +100,15 @@ def load_fibers(db, bbox, min_pts=2, clip=True):
     out = []
     with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)) as c:
         ids = [r[0] for r in c.execute(q, bbox)]
+        counted = _has_point_count(c)
         for fid in ids:
             rows = c.execute("SELECT first_segment, points FROM blocks WHERE fiber_id=? ORDER BY first_segment", (fid,))
-            # 3 x float64 little-endian per point.
-            P = np.concatenate(
-                [
-                    np.array(struct.unpack(f"<{3 * (len(b) // 24)}d", b), dtype=np.float64).reshape(-1, 3)
-                    for _, b in rows
-                ]
+            count = (
+                c.execute("SELECT coalesce(point_count,-1) FROM fibers WHERE id=?", (fid,)).fetchone()[0]
+                if counted
+                else None
             )
+            P = _afv_points(rows, count)
             keep = (
                 (P[:, 0] >= bbox["x0"])
                 & (P[:, 0] < bbox["x1"])
@@ -80,9 +119,12 @@ def load_fibers(db, bbox, min_pts=2, clip=True):
             )
             if not clip:
                 out.append((fid, P))
-            elif keep.sum() >= min_pts:
-                out.append((fid, P[keep]))
-    out.sort()
+            else:
+                edges = np.diff(np.r_[False, keep, False].astype(np.int8))
+                for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
+                    if end - start >= min_pts:
+                        out.append((fid, P[start:end]))
+    out.sort(key=lambda row: row[0])
     return out
 
 
@@ -94,17 +136,13 @@ def arclength(P, vox_mm):
 
 def iter_fibre_records(afv_path):
     """Read-only streaming native XYZ polylines, annotation lineage and stable IDs."""
-    connection = sqlite3.connect(f"file:{Path(afv_path).resolve()}?mode=ro", uri=True)
-    try:
-        query = """SELECT f.id,f.annotation,b.points FROM fibers f JOIN blocks b
+    with closing(sqlite3.connect(Path(afv_path).resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        count = "coalesce(f.point_count,-1)" if _has_point_count(connection) else "NULL"
+        query = f"""SELECT f.id,f.annotation,{count},b.first_segment,b.points FROM fibers f LEFT JOIN blocks b
                  ON b.fiber_id=f.id ORDER BY f.id,b.first_segment"""
-        for fid, rows in itertools.groupby(connection.execute(query), key=lambda r: r[0]):
-            chunks = []
-            for _, annotation, blob in rows:
-                chunks.append(np.frombuffer(blob, dtype="<f8").reshape(-1, 3))
-            yield dict(fibre_id=int(fid), points_xyz=np.concatenate(chunks), annotation=json.loads(annotation))
-    finally:
-        connection.close()
+        for (fid, annotation, declared), group in itertools.groupby(connection.execute(query), key=lambda row: row[:3]):
+            points = _afv_points(((first, blob) for _, _, _, first, blob in group if blob is not None), declared)
+            yield dict(fibre_id=int(fid), points_xyz=points, annotation=json.loads(annotation))
 
 
 def trilinear(F, z, y, x):

@@ -6,10 +6,47 @@ from copy import copy
 
 import numpy as np
 import torch
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
+from scipy.optimize import brentq
 from scipy.sparse import coo_matrix, csr_matrix, vstack
 
+from field_accuracy import field_error_upper, outward_field_factor
 from physical_grid import point_stencils
+
+
+def checked_integers(value: ArrayLike) -> NDArray[np.int64]:
+    raw = np.asarray(value)
+    if not raw.size and not isinstance(value, np.ndarray):
+        return raw.astype(np.int64)
+    if raw.dtype.kind not in "iu" or (
+        not isinstance(value, np.ndarray)
+        and any(isinstance(v, (bool, np.bool_)) for v in np.asarray(value, dtype=object).flat)
+    ):
+        raise ValueError("integer coordinates/groups required")
+    if raw.dtype.kind == "u" and raw.size and int(raw.max()) > np.iinfo(np.int64).max:
+        raise ValueError("indices exceed int64")
+    return raw.astype(np.int64, copy=False)
+
+
+def _constant_witnesses(response, magnitude, error, weights, group_ids, group_count):
+    """Independent and centered rows that determine the uniform offset beyond roundoff."""
+    positive = weights > 0
+    plain = np.flatnonzero(positive & (group_ids < 0) & (abs(response) > error))
+    rows = np.flatnonzero(positive & (group_ids >= 0))
+    # Use the nonoverlapping intervals of two positive-weight rows in a
+    # group. A singleton or equal-response group absorbs the constant shift.
+    groups = group_ids[rows]
+    lower, upper = response[rows] - error[rows], response[rows] + error[rows]
+    maximum = np.full(group_count, -np.inf)
+    minimum = np.full(group_count, np.inf)
+    np.maximum.at(maximum, groups, lower)
+    np.minimum.at(minimum, groups, upper)
+    first = np.zeros(len(maximum), dtype=np.intp)
+    second = first.copy()
+    lo, hi = maximum[groups] == lower, minimum[groups] == upper
+    first[groups[lo]], second[groups[hi]] = rows[lo], rows[hi]
+    different = maximum > minimum
+    return response, magnitude, error, plain, first[different], second[different]
 
 
 class QuadraticConstraints:
@@ -24,10 +61,9 @@ class QuadraticConstraints:
         n = self.matrix.shape[0]
         self.weights = np.broadcast_to(np.asarray(weights, float), (n,)).copy()
         self.targets = np.broadcast_to(np.asarray(targets, float), (n,)).copy()
-        raw = np.full(n, -1, np.int64) if groups is None else np.asarray(groups)
+        raw = np.full(n, -1, np.int64) if groups is None else checked_integers(groups)
         if (
             raw.shape != (n,)
-            or raw.dtype.kind not in "iu"
             or (raw < -1).any()
             or not np.isfinite(self.matrix.data).all()
             or not np.isfinite(self.weights).all()
@@ -40,20 +76,63 @@ class QuadraticConstraints:
         self.groups[use] = np.unique(self.groups[use], return_inverse=True)[1]
         ng = int(self.groups.max() + 1) if use.any() else 0
         self.group_sum = np.bincount(self.groups[use], weights=self.weights[use], minlength=ng)
+        if not np.isfinite(self.group_sum).all():
+            raise ValueError("nonfinite constraint group weight")
         self.members = coo_matrix((self.weights[use], (self.groups[use], np.flatnonzero(use))), shape=(ng, n)).tocsr()
         # Exact diagonal after coalescing shared interpolation nodes and eliminating means.
         diagonal = np.asarray(self.matrix.power(2).T @ self.weights).ravel()
         if ng:
             means = self.members @ self.matrix
-            inverse = np.divide(1, self.group_sum, out=np.zeros(ng), where=self.group_sum > 0)
-            diagonal -= np.asarray(means.power(2).T @ inverse).ravel()
-        if np.min(diagonal, initial=0) < -1e-8:
-            raise ValueError("negative quadratic diagonal")
+            # Divide before squaring to retain very small nonzero group masses.
+            normalized = means.copy()
+            nonzero_rows = np.repeat(np.arange(ng), np.diff(means.indptr))
+            normalized.data /= self.group_sum[nonzero_rows]
+            diagonal -= np.asarray(means.multiply(normalized).sum(axis=0)).ravel()
+        if not np.isfinite(diagonal).all() or np.min(diagonal, initial=0) < -1e-8:
+            raise ValueError("invalid quadratic diagonal")
         self.diagonal = np.maximum(diagonal, 0)
 
     @property
     def trace(self):
         return float(self.diagonal.sum())
+
+    def _constant_witnesses(self):
+        response = np.asarray(self.matrix.sum(axis=1)).ravel()
+        magnitude = np.asarray(abs(self.matrix).sum(axis=1)).ravel()
+        error = (np.diff(self.matrix.indptr) + 2) * np.finfo(float).eps * magnitude
+        return _constant_witnesses(response, magnitude, error, self.weights, self.groups, len(self.group_sum))
+
+    @property
+    def anchors_constant(self) -> bool:
+        """Positive-weight rows distinguish a constant shift after centering.
+
+        The test discounts rounding in the coefficient sums of interpolated
+        differences. A genuinely small coefficient in a one-node row still counts.
+        """
+        _, _, _, plain, first, _ = self._constant_witnesses()
+        return bool(plain.size or first.size)
+
+    def constant_anchor_resistance(self, path_resistance: float) -> float:
+        """Bound max nodal error squared / total quadratic error energy.
+
+        The path argument bounds the sum of reciprocal edge weights between any
+        two grid nodes. Each absolute observation controls the remaining constant.
+        For a group, subtract two observations to cancel the eliminated center.
+        """
+        if not np.isfinite(path_resistance) or path_resistance < 0:
+            return np.inf
+        response, magnitude, error, plain, first, second = self._constant_witnesses()
+        radius = np.sqrt(path_resistance)
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            absolute = (1 / np.sqrt(self.weights[plain]) + (magnitude[plain] + error[plain]) * radius) / (
+                abs(response[plain]) - error[plain]
+            )
+            group_noise = np.hypot(1 / np.sqrt(self.weights[first]), 1 / np.sqrt(self.weights[second]))
+            group_magnitude = magnitude[first] + error[first] + magnitude[second] + error[second]
+            gap = (response[first] - error[first]) - (response[second] + error[second])
+            centered = (group_noise + group_magnitude * radius) / gap
+            bound = min(np.min(absolute, initial=np.inf), np.min(centered, initial=np.inf)) ** 2
+            return float(np.nextafter(bound * (1 + 16 * np.finfo(float).eps), np.inf))
 
     @property
     def digest(self):
@@ -140,12 +219,68 @@ class QuadraticConstraints:
             self.matrix[:, local_nodes], self.weights, self.targets - self.matrix @ outside, self.groups
         )
 
-    def robust_weights(self, field, delta, center_weights=None):
+    def _huber_deviations(self, field, delta, centers=None):
+        """Eliminate each group's weighted Huber location at this actual field."""
+        residual = np.asarray(self.matrix @ np.asarray(field).ravel()).ravel() - self.targets
+        grouped = np.flatnonzero(self.groups >= 0)
+        if not len(grouped):
+            return residual
+        # Group together and sort by residual so a weighted median brackets a
+        # Huber center within ±delta, even with a very distant outlier.
+        order = grouped[np.lexsort((residual[grouped], self.groups[grouped]))]
+        boundaries = np.flatnonzero(np.diff(self.groups[order])) + 1
+        for rows in np.split(order, boundaries):
+            w = self.weights[rows]
+            if not w.any():
+                continue
+            if len(rows) == 1:
+                if centers is not None:
+                    centers[self.groups[rows[0]]] = residual[rows[0]]
+                residual[rows] = 0.0
+                continue
+            w = w / w.max()
+            values = residual[rows]
+            cumulative = np.cumsum(w)
+            median = values[np.searchsorted(cumulative, cumulative[-1] / 2)]
+            with np.errstate(over="ignore"):
+                offsets = values - median
+                clipped = np.clip(offsets / delta, -2, 2)
+
+            def score(offset):
+                return float(w @ np.clip(clipped - offset, -1, 1))
+
+            if score(0) == 0:
+                center = 0.0
+            elif score(-1) <= 0:
+                center = -1.0
+            elif score(1) >= 0:
+                center = 1.0
+            else:
+                center = brentq(score, -1.0, 1.0, xtol=1e-15)
+            if centers is not None:
+                centers[self.groups[rows[0]]] = median + center * delta
+            residual[rows] = offsets - center * delta
+        return residual
+
+    def _robust_state(self, field, delta, center_weights=None):
         if not np.isfinite(delta) or delta <= 0:
             raise ValueError("positive robust delta required")
-        r = abs(self.residual(field, center_weights))
-        factors = np.minimum(1, delta / np.maximum(r, delta))
-        return QuadraticConstraints(self.matrix, self.weights * factors, self.targets, self.groups), factors
+        centers = np.zeros(len(self.group_sum))
+        r = (
+            self._huber_deviations(field, delta, centers)
+            if center_weights is None
+            else self.residual(field, center_weights)
+        )
+        factors = np.minimum(1, delta / np.maximum(abs(r), delta))
+        effective = self.weights * factors
+        if not np.isfinite(r).all() or ((self.weights > 0) & (effective == 0)).any():
+            raise ValueError("Huber deviation or positive effective weight is not representable")
+        score = self.weights * np.clip(r, -delta, delta)
+        return QuadraticConstraints(self.matrix, effective, self.targets, self.groups), factors, score, centers
+
+    def robust_weights(self, field, delta, center_weights=None):
+        rows, factors, _, _ = self._robust_state(field, delta, center_weights)
+        return rows, factors
 
     def _structural_arrays(self):
         return (
@@ -207,6 +342,21 @@ class _QuadraticOperator:
             raise ValueError("operator requires float32/float64 and coo/csr layout")
         scalar = torch.float64 if precision == np.float64 else torch.float32
 
+        if precision == np.float32:
+            # A narrowed-away coefficient or weight can remove the only absolute
+            # observation and turn a constrained system into a singular one.
+            with np.errstate(over="ignore", under="ignore"):
+                for values in (c.weights, c.group_sum, c.targets, c.matrix.data, c.diagonal):
+                    cast = values.astype(precision)
+                    if not np.isfinite(cast).all():
+                        raise ValueError("constraint data exceed float32 range")
+                    if values is c.weights and np.any((values != 0) & (cast == 0)):
+                        raise ValueError("positive constraint weight underflows float32")
+                    if values is c.matrix.data and np.any((values != 0) & (cast == 0)):
+                        active_slot = np.repeat(c.weights > 0, np.diff(c.matrix.indptr))
+                        if np.any(active_slot & (values != 0) & (cast == 0)):
+                            raise ValueError("active constraint coefficient underflows float32")
+
         def tensor(a, dtype=scalar):
             return torch.tensor(a, dtype=dtype, device=device)
 
@@ -240,14 +390,18 @@ class _QuadraticOperator:
         self.target = tensor(c.targets)
         self.groups = tensor(c.groups, torch.long)
         self.use = self.groups >= 0
-        self.sum = tensor(c.group_sum)
+        # Use the represented weights and the same accumulation as center_weight.
+        # Converting the FP64 group sum separately can leave a spurious constant
+        # response even for two identical FP32 subnormal weights.
+        self.sum = torch.zeros(len(c.group_sum), dtype=scalar, device=device)
+        self.sum.index_add_(0, self.groups[self.use], self.w[self.use])
         self.diagonal = tensor(c.diagonal)
+        self.denominator = torch.where(self.sum > 0, self.sum, torch.ones_like(self.sum))
         self.active_rows = None
         if self.w.device.type == "cpu":
             self.active_rows = torch.nonzero(self.use, as_tuple=True)[0]
             self.active_groups = self.groups.index_select(0, self.active_rows)
             self.active_weights = self.w.index_select(0, self.active_rows)
-            self.denominator = self.sum.clamp_min(torch.finfo(self.w.dtype).tiny)
 
     def center_weight(self, r):
         v = self.w * r
@@ -263,7 +417,7 @@ class _QuadraticOperator:
                 )
                 return v
             total.index_add_(0, self.groups[self.use], v[self.use])
-            mean = total / self.sum.clamp_min(torch.finfo(self.w.dtype).tiny)
+            mean = total / self.denominator
             v = v.clone()
             v[self.use] -= self.w[self.use] * mean[self.groups[self.use]]
         return v
@@ -300,7 +454,7 @@ def consensus_constraints(points, segments, length_weights, origin, spacing, sha
     return QuadraticConstraints(
         sample_matrix(points, origin, spacing, shape, support),
         np.asarray(length_weights) * weight,
-        groups=np.asarray(segments, dtype=np.int64),
+        groups=segments,
     )
 
 
@@ -323,6 +477,178 @@ def combine_constraints(terms):
     )
 
 
+class _RelationObjective:
+    """Check the profiled nonlinear gradient on the original grid and hard anchors."""
+
+    def __init__(self, target, weights, spacing, constraints, separation, robust_delta, kwargs):
+        from field_solver import _array, _field_error_factor, _FieldOperator, _scalar
+
+        self.device = kwargs.get("device", "cpu")
+        self.constraints = constraints
+        self.separation = separation
+        self.atol = kwargs.get("field_atol")
+        self.scale = None
+
+        def declared(value, name):
+            if self.atol is None:
+                return value
+            from field_accuracy import declared_float64
+
+            return declared_float64(value, name)
+
+        def tensor(value, name, **options):
+            return _array(declared(value, name), name, self.device, dtype=torch.float64, **options)
+
+        self.delta = None if robust_delta is None else float(declared(robust_delta, "robust_delta"))
+
+        weight = tensor(weights, "weights")
+        self.nodal_weights = weight
+        self.target = tensor(target, "target")
+        self.spacing = declared(spacing, "spacing")
+        pairs = kwargs.get("pairs")
+        if pairs is not None:
+            pairs = torch.as_tensor(pairs, dtype=torch.long, device=self.device)
+        self.operator = _FieldOperator(weight, pairs, float(declared(kwargs.get("lam", 3.0), "lam")))
+        reference = kwargs.get("reference")
+        self.ref = None if reference is None else tensor(reference, "reference")
+        self.rw = tensor(kwargs.get("reference_weight", 0.0), "reference_weight")
+        fixed = kwargs.get("fixed")
+        self.baseline = torch.zeros_like(weight)
+        self.mask = torch.zeros_like(weight, dtype=torch.bool)
+        if fixed is not None:
+            hard_values = tensor(fixed, "fixed", shape=weight.shape, allow_nan=True)
+            self.mask = torch.isfinite(hard_values)
+            self.baseline[self.mask] = hard_values[self.mask]
+        if not self.mask.any() and not (self.rw > 0).any():
+            if not any(c is not None and c.anchors_constant for c in (constraints, separation)):
+                self.mask.view(-1)[0] = True  # The complete objective is translation invariant.
+        self.fixed_mask = self.mask.cpu().numpy()
+        self.fixed_values = self.baseline.cpu().numpy()[self.fixed_mask]
+        self.factor = None
+        if self.atol is not None:
+            self.atol = _scalar(declared(self.atol, "field_atol"), "field_atol", positive=True)
+            count = int((~self.mask).sum())
+            minimum = min((float(w.min()) for _, _, w in self.operator.edges if w.numel()), default=1.0)
+            if minimum <= 0:
+                raise ValueError("field_atol requires a positive grid edge weight")
+            if self.mask.any() or (self.rw > 0).any():
+                self.factor = _field_error_factor(
+                    weight.shape,
+                    count,
+                    minimum,
+                    has_fixed=bool(self.mask.any()),
+                    max_reference=float(self.rw.max()),
+                    min_reference=float(self.rw.min()),
+                )
+            elif constraints is not None and robust_delta is None and constraints.anchors_constant:
+                path = sum(n - 1 for n in weight.shape) / minimum
+                self.factor = constraints.constant_anchor_resistance(path) * np.sqrt(count)
+            else:
+                raise ValueError(
+                    "field_atol requires a quadratic anchor or a translation-invariant numerical gauge; "
+                    "absolute Huber or hinge rows alone give no uniform field-error bound"
+                )
+            self.factor = outward_field_factor(self.factor)
+            if not np.isfinite(self.factor):
+                raise ValueError("field_atol path bound exceeds the floating-point range")
+
+    def feasible(self, field):
+        # The physical residual uses the declared boundary. Strict acceptance
+        # also requires exact feasibility of the returned field itself.
+        actual = field[self.fixed_mask].astype(np.float64)
+        error = float(np.max(abs(actual - self.fixed_values), initial=0))
+        if not error:
+            return field, error
+        projected = field.astype(np.float64, copy=True)
+        projected[self.fixed_mask] = self.fixed_values
+        return projected, error
+
+    def _norm(self, field, robust_score=None):
+        from field_solver import _flux_residual_norm
+
+        normal = np.zeros(field.size, np.float64)
+        if self.constraints is not None:
+            rows = self.constraints
+            if robust_score is not None:
+                score = robust_score
+            elif self.delta is None:
+                score = rows.weights * rows.residual(field)
+            else:
+                deviation = rows._huber_deviations(field, self.delta)
+                score = rows.weights * np.clip(deviation, -self.delta, self.delta)
+            normal -= rows.matrix.T @ score
+        if self.separation is not None:
+            rows = self.separation
+            score = rows.weights * np.minimum(rows.matrix @ field.ravel() - rows.targets, 0.0)
+            normal -= rows.matrix.T @ score
+        x = torch.as_tensor(field, dtype=torch.float64, device=self.device)
+        constraint_residual = torch.as_tensor(normal, device=self.device)
+        return _flux_residual_norm(
+            self.operator,
+            self.target,
+            self.spacing,
+            x,
+            self.mask,
+            reference=self.ref,
+            reference_weight=self.rw,
+            constraint_residual=constraint_residual,
+        )
+
+    def norm_upper(self, field, centers):
+        """Roundoff enclosure of the true profiled score, including location uncertainty."""
+        from field_accuracy import _point, _row_residual, _scale, _sparse_interval, _sub, flux_norm_bounds
+
+        try:
+            with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+                extra = _point(np.zeros(field.size))
+                if self.constraints is not None:
+                    rows = self.constraints
+                    if self.delta is None:
+                        extra = _row_residual(rows, field)
+                    else:
+                        d = _sub(_sparse_interval(rows.matrix, _point(field.ravel())), _point(rows.targets))
+                        use = (rows.groups >= 0) & (rows.weights > 0)
+                        group = rows.groups[use]
+                        d[0][use], d[1][use] = _sub((d[0][use], d[1][use]), _point(centers[group]))
+                        clipped = tuple(np.clip(endpoint, -self.delta, self.delta) for endpoint in d)
+                        score = _scale(clipped, rows.weights)
+                        if use.any():
+                            # Moving a trial center to a real Huber center moves
+                            # every score in the same direction. Their changes in
+                            # absolute value sum to the trial score's imbalance.
+                            balance = _sparse_interval(rows.members, clipped)
+                            movement = np.minimum(balance[0][group], 0), np.maximum(balance[1][group], 0)
+                            score[0][use], score[1][use] = _sub((score[0][use], score[1][use]), movement)
+                        extra = _sub(extra, _sparse_interval(rows.matrix.T, score))
+                if self.separation is not None:
+                    rows = self.separation
+                    d = _sub(_sparse_interval(rows.matrix, _point(field.ravel())), _point(rows.targets))
+                    hinge = _scale(tuple(np.minimum(endpoint, 0) for endpoint in d), rows.weights)
+                    extra = _sub(extra, _sparse_interval(rows.matrix.T, hinge))
+                _, upper = flux_norm_bounds(
+                    self.operator,
+                    self.target,
+                    self.spacing,
+                    field,
+                    self.mask,
+                    reference=self.ref,
+                    reference_weight=self.rw,
+                    nodal_weights=self.nodal_weights,
+                    added_interval=tuple(endpoint.reshape(field.shape) for endpoint in extra),
+                )
+                return upper
+        except ArithmeticError:
+            return np.inf
+
+    def measure(self, field, robust_score):
+        norm = self._norm(field, robust_score)
+        if self.scale is None:
+            self.scale = self._norm(self.baseline.cpu().numpy()) or 1.0
+        if not np.isfinite(norm) or not np.isfinite(self.scale):
+            return None, None, None
+        return norm, self.scale, norm / self.scale
+
+
 def solve_with_relations(
     target,
     weights,
@@ -333,68 +659,165 @@ def solve_with_relations(
     outer_iterations=20,
     **kwargs,
 ):
-    """IRLS consensus and squared lower-bound hinge; finite penalties are not hard order."""
+    """Minimize the weighted Huber and squared lower-bound hinge objective.
+
+    The final free gradient uses the Huber locations and active hinges at the
+    returned free coordinates. Its relative norm uses the same objective at
+    prescribed anchors and zero free values (absolute norm for zero reference).
+    An optional field_atol encloses the full nonlinear gradient and requires a uniform
+    quadratic anchor (hard data, reference, fixed quadratic constraints or a
+    genuine translation gauge). Frozen IRLS curvature alone gives no such bound.
+    """
     from field_solver import solve_field
 
     if type(outer_iterations) is not int or outer_iterations < 1:
         raise ValueError("invalid outer iterations")
     if separation is not None and (separation.groups >= 0).any():
         raise ValueError("separation cannot have consensus groups")
-    current = constraints
     dtype = kwargs.get("dtype", "float32")
     if dtype not in ("float32", "float64"):
         raise ValueError("dtype must be float32 or float64")
     if kwargs.get("return_tensor", False):
         raise ValueError("solve_with_relations requires NumPy results")
+    nonlinear = (constraints is not None and robust_delta is not None) or separation is not None
+    objective = (
+        _RelationObjective(target, weights, spacing, constraints, separation, robust_delta, kwargs)
+        if nonlinear
+        else None
+    )
+    if objective is not None:
+        robust_delta = objective.delta
     initial = kwargs.pop("initial", None)
-    if initial is None:
-        initial = np.zeros(weights.shape, dtype)
-    field = np.asarray(initial, dtype)
+    field = np.zeros(weights.shape, dtype) if initial is None else np.asarray(initial, dtype)
+
+    def active_rows(x):
+        if separation is None:
+            return None
+        return np.asarray(separation.matrix @ x.ravel()).ravel() < separation.targets
+
+    def frozen(rows, active):
+        if active is None:
+            return rows
+        hinge = QuadraticConstraints(separation.matrix, separation.weights * active, separation.targets)
+        return combine_constraints([rows, hinge])
+
+    current = constraints
     factors = np.ones(0 if constraints is None else len(constraints.weights))
+    active = active_rows(field)
     history = []
-    info = {}
     stable = False
+    stationary_norm, stationary_scale, stationary_residual = None, None, None
+    field_bound = None
+    boundary_error = 0.0
+    inner_options = dict(kwargs)
+    if nonlinear:
+        # The field budget checks the physical objective, not an intermediate
+        # quadratic. The residual tolerance of inner solves is tightened below.
+        inner_options.pop("field_atol", None)
+    upper_norm = None
     for iteration in range(outer_iterations):
-        active = None
-        hinge = None
-        if separation is not None:
-            active = np.asarray(separation.matrix @ field.ravel()).ravel() < separation.targets
-            hinge = QuadraticConstraints(separation.matrix, separation.weights * active, separation.targets)
         field, info = solve_field(
-            target, weights, spacing, constraints=combine_constraints([current, hinge]), initial=field, **kwargs
+            target, weights, spacing, constraints=frozen(current, active), initial=field, **inner_options
         )
-        if not info["converged"]:
-            break
-        change = 0
+        evaluated, boundary_error = objective.feasible(field) if objective is not None else (field, 0.0)
+        next_active = active_rows(evaluated)
+        change = 0.0
+        robust_score = None
+        centers = None
         if robust_delta is not None and constraints is not None:
-            current, newfactors = constraints.robust_weights(field, robust_delta, center_weights=current.weights)
-            change = float(np.max(abs(newfactors - factors), initial=0))
-            factors = newfactors
-        newactive = (
-            None if separation is None else np.asarray(separation.matrix @ field.ravel()).ravel() < separation.targets
-        )
-        stable = change <= 1e-3 and (active is None or np.array_equal(active, newactive))
+            current, updated, robust_score, centers = constraints._robust_state(evaluated, robust_delta)
+            change = float(np.max(abs(updated - factors), initial=0))
+            factors = updated
+        same_active = np.array_equal(active, next_active)
+        active = next_active
+        if not nonlinear:
+            stationary_residual = info["relative_residual"]
+            stationary_norm = info.get("residual_norm")
+            stationary_scale = info.get("residual_scale")
+            stable = info["converged"]
+        elif change <= 1e-3 or not same_active or iteration + 1 == outer_iterations or not info["converged"]:
+            # The factors come from the profiled Huber centers at this field. A
+            # stable active set or tiny weight change alone does not certify its score.
+            stationary_norm, stationary_scale, stationary_residual = objective.measure(evaluated, robust_score)
+            stable = bool(
+                info["converged"]
+                and stationary_residual is not None
+                and stationary_residual <= kwargs.get("rtol", 1e-5)
+            )
+            if objective.atol is not None:
+                upper_norm = objective.norm_upper(evaluated, centers)
+                field_bound = None
+                if boundary_error == 0 and np.isfinite(upper_norm):
+                    estimate = field_error_upper(objective.factor, upper_norm)
+                    if np.isfinite(estimate):
+                        field_bound = estimate
+                stable = stable and field_bound is not None and field_bound <= objective.atol
+            if not stable and stationary_scale is not None and info["converged"]:
+                # The frozen quadratic's RHS can have different units of scale
+                # from the fixed nonlinear reference. Ask its PCG for enough accuracy.
+                desired = kwargs.get("rtol", 1e-5) * stationary_scale
+                if objective.atol is not None and objective.factor > 0:
+                    desired = min(desired, objective.atol / objective.factor)
+                inner_options["rtol"] = max(
+                    np.finfo(float).tiny, min(inner_options.get("rtol", 1e-5), 0.5 * desired / info["residual_scale"])
+                )
+        else:
+            stationary_norm, stationary_scale, stationary_residual, field_bound = None, None, None, None
         history.append(
             dict(
                 iteration=iteration + 1,
                 weight_change=change,
-                active_separation=int(newactive.sum()) if newactive is not None else 0,
+                active_separation=int(active.sum()) if active is not None else 0,
+                stationary_relative_residual=stationary_residual,
             )
         )
-        if stable:
+        if (
+            stable
+            or not info["converged"]
+            or (objective is not None and objective.atol is not None and boundary_error > 0)
+        ):
             break
-    violations = (
-        0
-        if separation is None
-        else int(np.sum(np.asarray(separation.matrix @ field.ravel()).ravel() < separation.targets))
-    )
+
+    reason = info["reason"]
+    if info["converged"] and not stable:
+        reason = "outer_iteration_limit"
+        if (
+            objective is not None
+            and objective.atol is not None
+            and stationary_residual is not None
+            and stationary_residual <= kwargs.get("rtol", 1e-5)
+        ):
+            reason = "field_accuracy"
+    if objective is not None and objective.atol is not None and boundary_error > 0:
+        reason, stable, field_bound = "anchor_precision", False, None
     info = dict(
         info,
-        converged=bool(info.get("converged") and stable),
-        outer_converged=stable,
+        converged=bool(stable),
+        reason=reason,
+        inner_converged=info["converged"],
+        inner_reason=info["reason"],
+        inner_relative_residual=info["relative_residual"],
+        inner_residual_norm=info.get("residual_norm"),
+        inner_residual_scale=info.get("residual_scale"),
+        residual_scale=stationary_scale,
+        residual_norm=stationary_norm,
+        relative_residual=stationary_residual,
+        outer_converged=bool(stable),
         outer_history=history,
-        separation_violations=violations,
+        separation_violations=int(active.sum()) if active is not None else 0,
         robust_factors=factors.tolist(),
         limitation="Soft order penalties and numerical convergence do not certify physical identity.",
     )
+    if objective is not None:
+        info["convergence_criterion"] = "nonlinear_relative_residual"
+    if objective is not None and objective.atol is not None:
+        info.update(
+            field_atol=objective.atol,
+            field_residual_norm=stationary_norm,
+            field_error_bound=field_bound,
+            field_residual_upper=upper_norm if upper_norm is not None and np.isfinite(upper_norm) else None,
+            field_anchor_error=boundary_error,
+            max_anchor_error=boundary_error,
+            convergence_criterion="nonlinear_residual_and_field_error_bound",
+        )
     return field, info

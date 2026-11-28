@@ -74,6 +74,18 @@ relative to the configuration file. Arrays must be numeric ZYX volumes.
 Optional file `sha256` expectations are checked. Zarr observations retain hashes
 of the actual sampled crops rather than pretending to hash a remote dataset.
 
+CT reads from unsharded Zarr require a stored payload for each chunk sampled by
+default. Other Zarr sources can request this check with `"missing_chunks": "error"`.
+A stored shard can contain individual chunks with no payload. The loader rejects
+sharded arrays in strict mode because it cannot verify the presence of each inner
+chunk. Supply an unsharded source with verified coverage for this mode.
+
+For a complete sparse acquisition whose fill value is known to be a physical
+observation, set `"missing_chunks": "fill_value"` on that source. This policy
+also supports sharded arrays and allows fill values to supply exterior anchors
+or air. Its validity depends on the acquisition's coverage contract. NPY inputs
+contain all array elements.
+
 The raw-observation route uses:
 
 - `ct`: CT for declared exterior anchors and optional visual QC.
@@ -89,7 +101,13 @@ The raw-observation route uses:
   channels, normalized before use.
 - `hemisphere_xy` with `orientation.mode="radial"`: the existing byte encoding
   `x=(nx-128)/127`, `y=(ny-128)/127`, positive reconstructed Z, followed by a
-  supplied radial orientation prior.
+  supplied radial orientation prior. The decoder orients native directors before
+  interpolation. Co-registered component grids support arbitrary spatial
+  variation. Staggered grids require shared sample corners or a component that
+  is constant on the full native stencil of its partner at each requested point.
+  Other staggered inputs need co-registered components from the source producer.
+  Where oriented directors cancel exactly, a positive target density requires a
+  resolved direction. A zero density can still describe a zero gradient.
 
 Radial orientation needs `orientation.centerline` with `path`, matching `frame`
 and optional `sha256`. Its JSON contains `control_points` with `x`, `y`, `z`;
@@ -130,7 +148,14 @@ to validate a bound cache.
 
 ## Construction settings and artifacts
 
-Supported solver settings are `device`, positive `rtol`, and integer `maxiter`.
+Supported solver settings are `device`, positive `rtol`, positive `field_atol_turns` and integer `maxiter`.
+Set `solver.field_atol_turns` to require a conservative upper bound on the maximum algebraic error in the winding coordinate. The signed global, local and whole-reference routes multiply this value by the declared `sheet_step` to obtain the solver's raw-field tolerance. Receipts report the requested and achieved bound in turns. The bound concerns the discretized objective and its declared gauge or anchors. Physical sheet identification requires separate evidence.
+
+In coarse and continuous tile pilots the bound applies to the decoded assembled field on the global equations with fixed outer faces. Coarse, monolithic comparison and individual tile solves use their own residual criterion. The pilot checks the final global residual and the requested field bound in addition to its comparison gates. A failed assembled field can be retained with provisional status. The coarse pilot CLI accepts `--field-atol-turns` to override the dataset value.
+
+With a field budget, the pilot evaluates the declared target, nodal weights, spacing and pair weight before any float32 solve conversion. External reference samples used as hard faces retain binary64 precision. If a stored face differs from its prescribed value, the receipt reports `max_anchor_error` in raw field units and leaves the field error bound unset.
+
+Sealed prediction applies the bound to the candidate. The legacy initializer and baseline comparison use the legacy residual test. Standalone legacy construction and the pure unsigned `arrival-boundary` route reject `field_atol_turns`. In a mixed local run the signed stages use the field budget and B5 uses its separate arrival tolerance.
 Constraint settings are `pair_weight`, `pitch_mm`, optional positive `trace_target`,
 and local/legacy `fiber_limit` / `pair_limit`. A `trace_target` normalizes operator
 strength from geometry before solving; it is not a fitted field scale. Unknown

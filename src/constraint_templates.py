@@ -6,6 +6,7 @@ import threading
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from functools import cached_property
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -13,21 +14,9 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy.sparse import coo_matrix, csr_matrix
 
-from field_constraints import QuadraticConstraints
+from field_constraints import QuadraticConstraints, _constant_witnesses, checked_integers
 from field_store import BlockStore
 from physical_grid import point_stencils
-
-
-def _integers(value: ArrayLike) -> NDArray[np.int64]:
-    raw = np.asarray(value)
-    if raw.dtype.kind not in "iu" or (
-        not isinstance(value, np.ndarray)
-        and any(isinstance(v, (bool, np.bool_)) for v in np.asarray(value, dtype=object).flat)
-    ):
-        raise ValueError("integer coordinates/groups required")
-    if raw.dtype.kind == "u" and raw.size and raw.max() > np.iinfo(np.int64).max:
-        raise ValueError("indices exceed int64")
-    return raw.astype(np.int64, copy=False)
 
 
 def _real(value: ArrayLike) -> NDArray[np.float64]:
@@ -44,18 +33,29 @@ def _owned(array: NDArray[Any]) -> NDArray[Any]:
     return np.frombuffer(array.tobytes(), dtype=array.dtype).reshape(array.shape)
 
 
+def _plan_store(read_nodes):
+    if getattr(read_nodes, "__func__", None) is BlockStore.nodes:
+        return read_nodes.__self__
+    # A solver reader can opt in to read_nodes(flat, plan=...) while applying its own field values.
+    return getattr(read_nodes, "_plan_store", None)
+
+
 class _Template:
-    def __init__(self, matrix, weights, targets, groups, outside_nodes, outside_coeff, outside_slots, width):
+    def __init__(
+        self, matrix, weights, targets, groups, outside_nodes, outside_coeff, outside_slots, width, source_rows
+    ):
         self.columns, inverse = np.unique(matrix.indices, return_inverse=True)
         compact = csr_matrix((matrix.data, inverse, matrix.indptr), shape=(matrix.shape[0], len(self.columns)))
         self.compact = QuadraticConstraints(compact, weights, targets, groups)
         c = self.compact
         self.matrix = csr_matrix((c.matrix.data, self.columns[c.matrix.indices], c.matrix.indptr), shape=matrix.shape)
         self.nodes, self.coeff, self.slots, self.width = outside_nodes, outside_coeff, outside_slots, width
+        self.source_rows = source_rows
         self.live = None
         self.gather_plan = None
         arrays = (
             self.columns,
+            source_rows,
             outside_nodes,
             outside_coeff,
             outside_slots,
@@ -79,16 +79,16 @@ class _Template:
     def restrict(self, read_nodes):
         terms = np.zeros((self.matrix.shape[0], self.width), np.float64)
         if self.nodes.size:
-            store = getattr(read_nodes, "__self__", None)
-            if (
-                self.gather_plan is not None
-                and getattr(read_nodes, "__func__", None) is BlockStore.nodes
-                and store.shape == self.gather_plan.shape
-                and store.chunk == self.gather_plan.chunk
-            ):
-                values = _real(store.read_nodes_plan(self.gather_plan))
+            plan = self.gather_plan
+            store = _plan_store(read_nodes)
+            if plan is not None and store is not None and (store.shape, store.chunk) == (plan.shape, plan.chunk):
+                if getattr(read_nodes, "__func__", None) is BlockStore.nodes:
+                    values = store.read_nodes_plan(plan)
+                else:
+                    values = read_nodes(self.nodes, plan=plan)
             else:
-                values = _real(read_nodes(self.nodes))
+                values = read_nodes(self.nodes)
+            values = _real(values)
             if values.shape != self.nodes.shape:
                 raise ValueError("exterior node reader returned a different shape")
             terms.ravel()[self.slots] = values * self.coeff
@@ -100,6 +100,7 @@ class _Template:
             result.diagonal = np.zeros(self.matrix.shape[1], np.float64)
             result.diagonal[self.columns] = self.compact.diagonal
             result.diagonal.setflags(write=False)
+        result._source_rows = self.source_rows
         self.live = weakref.ref(result)
         return result
 
@@ -137,10 +138,10 @@ class StencilConstraints:
         spatial_index_bytes: int = 0,
         template_cache_policy: str = "lru",
     ):
-        shape = _integers(shape_zyx)
+        shape = checked_integers(shape_zyx)
         if shape.shape != (3,) or (shape < 1).any() or math.prod(map(int, shape)) > np.iinfo(np.intp).max:
             raise ValueError("invalid stencil grid")
-        nodes, coefficients = _integers(nodes), _real(coefficients)
+        nodes, coefficients = checked_integers(nodes), _real(coefficients)
         if (
             nodes.ndim != 2
             or nodes.shape[1] == 0
@@ -152,7 +153,7 @@ class StencilConstraints:
         n = len(nodes)
         weights = np.broadcast_to(_real(weights), (n,))
         targets = np.broadcast_to(_real(targets), (n,))
-        groups = np.full(n, -1, np.int64) if groups is None else _integers(groups)
+        groups = np.full(n, -1, np.int64) if groups is None else checked_integers(groups)
         if groups.shape != (n,) or (groups < -1).any() or (weights < 0).any():
             raise ValueError("invalid stencil weights/groups")
         if type(cache_bytes) is not int or cache_bytes < 0:
@@ -188,6 +189,60 @@ class StencilConstraints:
         self._entries: OrderedDict[tuple[tuple[int, ...], tuple[int, ...]], tuple[_Template | None, int]] = (
             OrderedDict()
         )
+
+    @cached_property
+    def anchors_constant(self) -> bool:
+        """Whether the original (unrestricted) rows constrain a uniform field shift."""
+        n = len(self._weights)
+        response, magnitude, error = np.empty(n), np.empty(n), np.empty(n)
+        for start in range(0, n, 8192):
+            end = min(start + 8192, n)
+            row, col = np.nonzero(self._coeff[start:end])
+            unique, indices = np.unique(self._nodes[start:end][row, col], return_inverse=True)
+            matrix = csr_matrix((self._coeff[start:end][row, col], (row, indices)), shape=(end - start, len(unique)))
+            matrix.eliminate_zeros()
+            response[start:end] = np.asarray(matrix.sum(axis=1)).ravel()
+            magnitude[start:end] = np.asarray(abs(matrix).sum(axis=1)).ravel()
+            error[start:end] = (np.diff(matrix.indptr) + 2) * np.finfo(float).eps * magnitude[start:end]
+        groups = self._groups.copy()
+        use = groups >= 0
+        unique_groups, groups[use] = np.unique(groups[use], return_inverse=True)
+        _, _, _, plain, first, _ = _constant_witnesses(
+            response, magnitude, error, self._weights, groups, len(unique_groups)
+        )
+        return bool(plain.size or first.size)
+
+    def _coupled_batches(self, visits, chunk):
+        """Colours where an active independent row or consensus group touches two owned cores.
+
+        Work in bounded row slices. Only groups spanning slices need retained
+        state; a repeated or cancelling coefficient can conservatively serialize
+        a batch but cannot hide a coupling.
+        """
+        coupled = set()
+        first_group_core = {}
+        for start in range(0, len(self._weights), 8192):
+            end = min(start + 8192, len(self._weights))
+            rows, cols = np.nonzero((self._coeff[start:end] != 0) & (self._weights[start:end, None] > 0))
+            if not rows.size:
+                continue
+            rows += start
+            coords = tuple(a // chunk for a in np.unravel_index(self._nodes[rows, cols], self.shape))
+            cores = np.ravel_multi_index(coords, visits.shape)
+            batch = visits[coords]
+            group = self._groups[rows]
+            factor = np.where(group < 0, -rows - 1, group)
+            order = np.lexsort((cores, batch, factor))
+            factor, batch, cores = factor[order], batch[order], cores[order]
+            first = np.r_[0, 1 + np.flatnonzero((factor[1:] != factor[:-1]) | (batch[1:] != batch[:-1]))]
+            last = np.r_[first[1:] - 1, len(order) - 1]
+            coupled.update(batch[first[cores[first] != cores[last]]].tolist())
+            for i in first[factor[first] >= 0]:
+                key = (int(factor[i]), int(batch[i]))
+                if key[1] not in coupled and first_group_core.setdefault(key, cores[i]) != cores[i]:
+                    coupled.add(key[1])
+        coupled.discard(-1)
+        return coupled
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -374,6 +429,7 @@ class StencilConstraints:
             coefficients[outside],
             np.flatnonzero(outside),
             self._nodes.shape[1],
+            rows,
         )
 
     def restrict(
@@ -395,7 +451,7 @@ class StencilConstraints:
         It owns its static arrays; every restrict call reads current exterior values.
         An optional BlockStore reader prepares a byte-accounted location-only gather plan.
         """
-        low, high = _integers(lo), _integers(hi)
+        low, high = checked_integers(lo), checked_integers(hi)
         if (
             low.shape != (3,)
             or high.shape != (3,)
@@ -413,8 +469,9 @@ class StencilConstraints:
                 return template
             self.stats["misses"] += 1
         template = self._build(low, high)
-        if template is not None and template.nodes.size and getattr(read_nodes, "__func__", None) is BlockStore.nodes:
-            template.gather_plan = getattr(read_nodes, "__self__").prepare_nodes(template.nodes)
+        store = _plan_store(read_nodes)
+        if template is not None and template.nodes.size and store is not None:
+            template.gather_plan = store.prepare_nodes(template.nodes)
             template.nbytes += template.gather_plan.nbytes
         with self._lock:
             if key in self._entries:  # Another thread built the same box meanwhile.

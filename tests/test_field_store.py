@@ -839,3 +839,16 @@ def test_failed_parallel_read_drains_other_workers_before_releasing_transaction(
                 reading.result(timeout=5)
         store.commit((0, 0, 0), np.full((2, 2, 2), 3), {})
         np.testing.assert_array_equal(store.read((0, 0, 0), shape), np.broadcast_to([3, 3, 2, 2], shape))
+
+
+@pytest.mark.parametrize("sequence", [False, True])
+def test_exact_mask_rejects_unrepresentable_integer_before_float64_conversion(tmp_path, sequence):
+    root = tmp_path / "int-anchor"
+    with create(root, shape=(1, 1, 2)) as store:
+        raw = [[[2**53 + 1, 0.0]]] if sequence else np.array([[[2**53 + 1, 0]]], np.int64)
+        mask = np.array([[[True, False]]])
+        with pytest.raises(ValueError, match="represent"):
+            store.commit((0, 0, 0), raw, {}, exact_mask=mask)
+        assert not store.manifest["chunks"]
+        store.commit((0, 0, 0), raw, {}, exact_mask=~mask)
+        assert store.nodes([1])[0] == 0.0

@@ -137,3 +137,16 @@ def test_forced_and_unknown_memory():
     assert plan["source"] != "given"
     with pytest.raises(ValueError):
         plan_memory((64, 64, 64), 64, 8, tier="ram")
+
+
+def test_dense_anchor_storage_changes_the_planned_tier_when_needed():
+    shape = (128, 64, 64)
+    ordinary = field_bytes(shape, 64)
+    assert field_bytes(shape, 64, wide_anchor_chunks=1) == ordinary + 4 * 64**3
+    assert field_bytes(shape, 64, wide_anchor_chunks=None) == ordinary + 4 * 128 * 64**2
+    assert field_bytes(shape, 64, wide_anchor_chunks=200) == field_bytes(shape, 64, wide_anchor_chunks=None)
+    with pytest.raises(ValueError):
+        field_bytes(shape, 64, wide_anchor_chunks=-1)
+    options = dict(available=3 << 20, reserve_fraction=0, reserve_min_bytes=0)
+    assert plan_memory(shape, 64, 1, **options)["checkpoint"] == "sweep"
+    assert plan_memory(shape, 64, 1, wide_anchor_chunks=None, **options)["checkpoint"] == "block"

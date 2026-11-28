@@ -1,9 +1,11 @@
 """Explicit dataset geometry and read-only sources; no scroll or host defaults."""
 
 import json
+import math
 import sqlite3
 from contextlib import closing
 from copy import deepcopy
+from fractions import Fraction
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -23,6 +25,50 @@ def positive(value, name):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be positive and finite")
     return float(value)
+
+
+def exact_positive(value, name):
+    represented = positive(value, name)
+    if Fraction(represented) != Fraction(value):
+        raise ValueError(f"{name} must be exactly representable in float64 for a field bound")
+    return represented
+
+
+def field_accuracy_options(settings, sheet_step):
+    """Map a requested winding-coordinate bound to the solver's calibrated raw field units."""
+    if "field_atol_turns" not in settings:
+        return {}
+    turns = exact_positive(settings["field_atol_turns"], "field_atol_turns")
+    step = exact_positive(sheet_step, "sheet_step")
+    raw = positive(turns * step, "field_atol in raw field units")
+    if Fraction(raw) > Fraction(turns) * Fraction(step):
+        raw = math.nextafter(raw, 0.0)
+    return {"field_atol": positive(raw, "field_atol in raw field units")}
+
+
+def field_bound_turns(bound, sheet_step):
+    """Convert an upper bound without rounding the result below its exact ratio."""
+    if bound is None or not math.isfinite(bound):
+        return None
+    bound, step = float(bound), float(sheet_step)
+    turns = bound / step
+    if not math.isfinite(turns):
+        return None
+    if Fraction(turns) * Fraction(step) < Fraction(bound):
+        turns = math.nextafter(turns, math.inf)
+    return turns if math.isfinite(turns) else None
+
+
+def record_field_accuracy(info, settings, sheet_step):
+    if "field_atol_turns" in settings:
+        info["field_atol_turns"] = settings["field_atol_turns"]
+        bound = info.get("field_error_bound")
+        turns = field_bound_turns(bound, sheet_step)
+        info["field_error_bound_turns"] = turns
+        if info.get("converged"):
+            raw = field_accuracy_options(settings, sheet_step)["field_atol"]
+            if info.get("field_atol") != raw or turns is None or not 0 <= bound <= raw:
+                raise ValueError("converged solver receipt lacks the requested finite field error bound")
 
 
 def frame(value):
@@ -94,7 +140,18 @@ def load_dataset(path):
             },
             "orientation": {"mode", "centerline"},
             "sources": {"ct", "surface", "nx", "ny", "nz", "density"},
-            "artifacts": {"split", "reference_field", "reference_metadata", "evaluation_case", "annotations"},
+            "artifacts": {
+                "split",
+                "reference_field",
+                "reference_metadata",
+                "evaluation_case",
+                "annotations",
+                "certificate_plan",
+                "legacy_certificate_plan",
+                "sealed_certificate_plan",
+                "whole_certificate_plan",
+                "pilot_certificate_plan",
+            },
             "context": {
                 "calibration_ids",
                 "split_seed",
@@ -118,7 +175,9 @@ def load_dataset(path):
         if "arrival_tolerance" in data.get("context", {}):
             positive(data["context"]["arrival_tolerance"], "arrival_tolerance")
         for source in data.get("sources", {}).values():
-            _keys(source, {"path", "sha256", "frame", "origin_xyz", "spacing_xyz"}, "source")
+            _keys(source, {"path", "sha256", "frame", "origin_xyz", "spacing_xyz", "missing_chunks"}, "source")
+            if source.get("missing_chunks", "error") not in ("error", "fill_value"):
+                raise ValueError("source missing_chunks must be error or fill_value")
         for entry in data.get("artifacts", {}).values():
             _keys(entry, {"path", "sha256", "frame"}, "artifact")
         if "centerline" in data.get("orientation", {}):
@@ -145,14 +204,14 @@ def load_dataset(path):
                 "holdout settings",
             )
         setting_keys = {
-            "solver": {"device", "rtol", "maxiter"},
+            "solver": {"device", "rtol", "maxiter", "field_atol_turns"},
             "constraints": {"pair_weight", "pitch_mm", "trace_target", "fiber_limit", "pair_limit"},
         }
         for group, keys in setting_keys.items():
             settings = data.get(group, {})
             if not isinstance(settings, dict) or set(settings) - keys:
                 raise ValueError(f"unknown {group} settings")
-            for key in ("rtol", "pitch_mm", "trace_target"):
+            for key in ("rtol", "field_atol_turns", "pitch_mm", "trace_target"):
                 if key in settings:
                     positive(settings[key], key)
             for key in ("maxiter", "fiber_limit", "pair_limit"):
@@ -307,7 +366,51 @@ def artifact_path(dataset, name):
     return path
 
 
-def open_source(source):
+def _zarr_chunk_policy(volume, policy):
+    """Check missing payloads at the read, including on earlier Zarr 3 clients."""
+    if policy == "error":
+        from zarr.codecs import ShardingCodec
+
+        # read_missing_chunks guards a missing storage key, but a present shard can
+        # omit an inner chunk and return fill. Check the codec pipeline: Array.shards
+        # also overlooks sharding combined with another codec.
+        codecs = getattr(getattr(volume, "metadata", None), "codecs", ())
+        if any(isinstance(codec, ShardingCodec) for codec in codecs):
+            raise ValueError(
+                "strict observation reads cannot verify inner chunks of sharded Zarr arrays; use an unsharded source"
+            )
+    if hasattr(getattr(volume, "config", None), "read_missing_chunks"):
+        return volume.with_config({"read_missing_chunks": policy == "fill_value"})
+    if policy == "fill_value":
+        return volume  # This is the Zarr 3 default before per-array chunk policy.
+    import zarr
+    from zarr.storage import WrapperStore
+
+    class StoredChunks(WrapperStore):
+        @staticmethod
+        def checked(key, payload):
+            if payload is None and key.rsplit("/", 1)[-1] not in {
+                ".zarray",
+                ".zattrs",
+                ".zgroup",
+                ".zmetadata",
+                "zarr.json",
+            }:
+                raise ValueError(f"missing Zarr observation chunk: {key}")
+            return payload
+
+        async def get(self, key, prototype, byte_range=None):
+            return self.checked(key, await super().get(key, prototype, byte_range))
+
+        async def get_partial_values(self, prototype, key_ranges):
+            key_ranges = list(key_ranges)
+            values = await super().get_partial_values(prototype, key_ranges)
+            return [self.checked(key, value) for (key, _), value in zip(key_ranges, values, strict=True)]
+
+    return zarr.open_array(store=StoredChunks(volume.store), path=volume.path, mode="r")
+
+
+def open_source(source, *, require_stored_chunks=False):
     """Read a local NPY or declared Zarr array; validate supplied file identity."""
     path = source["path"]
     if source.get("sha256") is not None and sha256(path) != source["sha256"]:
@@ -318,6 +421,12 @@ def open_source(source):
         import zarr
 
         volume = zarr.open(path, mode="r")
+        policy = source.get("missing_chunks", "error" if require_stored_chunks else "fill_value")
+        if policy not in ("error", "fill_value"):
+            raise ValueError("source missing_chunks must be error or fill_value")
+        if not isinstance(volume, np.ndarray) and (policy == "error" or "missing_chunks" in source):
+            # Apply the source's policy only to this read handle.
+            volume = _zarr_chunk_policy(volume, policy)
     if len(volume.shape) != 3 or np.dtype(volume.dtype).kind not in "biuf":
         raise ValueError("source must be a numeric ZYX volume")
     return volume

@@ -1,6 +1,7 @@
 """Single-writer, recoverable ZYX fields with bounded NPZ reader retention.
 
-Chunks encode float32 deltas about a float64 mean. This is quantized storage,
+Chunks ordinarily encode float32 deltas about a float64 offset. Prescribed
+values can require an unshifted float64 chunk. Other stored values are quantized,
 not a convergence certificate or a lossless float64 export. Missing chunks are
 numerical zero with no observations; an explicit boolean mask survives even a
 zero-valued commit. Progress is caller-owned JSON (including cumulative sweep
@@ -44,7 +45,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 _Key = tuple[int, int, int]
-_Chunk = tuple[NDArray[np.float32], float, NDArray[np.uint8]]
+_Chunk = tuple[NDArray[np.float32] | NDArray[np.float64], float, NDArray[np.uint8]]
 
 
 @dataclass(frozen=True)
@@ -175,7 +176,8 @@ def _array(raw: bytes, shapes: tuple[tuple[int, ...], ...], dtype: Any) -> NDArr
         shape, fortran, actual_dtype = np.lib.format.read_array_header_2_0(stream)
     else:
         raise ValueError("unsupported checkpoint NPY version")
-    if shape not in shapes or actual_dtype != np.dtype(dtype):
+    allowed = dtype if isinstance(dtype, tuple) else (dtype,)
+    if shape not in shapes or actual_dtype not in tuple(np.dtype(t) for t in allowed):
         raise ValueError("checkpoint array shape/dtype differs")
     data = stream.read()
     if len(data) != math.prod(shape) * actual_dtype.itemsize:
@@ -186,7 +188,7 @@ def _array(raw: bytes, shapes: tuple[tuple[int, ...], ...], dtype: Any) -> NDArr
 def _decode(raw: bytes, shape: _Key) -> _Chunk:
     count = math.prod(shape)
     specifications = {
-        "delta.npy": ((shape,), np.float32, count * 4),
+        "delta.npy": ((shape,), (np.float32, np.float64), count * 8),
         "offset.npy": (((),), np.float64, 8),
         "observed.npy": (((0,), ((count + 7) // 8,)), np.uint8, (count + 7) // 8),
     }
@@ -204,6 +206,8 @@ def _decode(raw: bytes, shape: _Key) -> _Chunk:
     except (BadZipFile, EOFError, OSError, RuntimeError) as error:
         raise ValueError("invalid checkpoint NPZ") from error
     delta, offset, observed = arrays["delta.npy"], float(arrays["offset.npy"]), arrays["observed.npy"]
+    if delta.dtype == np.float64 and offset != 0:
+        raise ValueError("lossless checkpoint values require a zero offset")
     with np.errstate(over="ignore", invalid="ignore"):
         finite = np.isfinite(delta.astype(np.float64) + offset).all()
     if not finite or not math.isfinite(offset):
@@ -305,6 +309,7 @@ class BlockStore:
             if resume:
                 self._manifest = _json_load(_read_file(self.root / "CHECKPOINT.json"))
                 self._validate_manifest(identity)
+                self._stored_bytes = sum(v["bytes"] for v in self._manifest["chunks"].values())
                 for label, record in self._manifest["chunks"].items():
                     key = self._label_key(label)
                     _decode(self._payload(record), self._shape(key))
@@ -326,6 +331,12 @@ class BlockStore:
     def manifest(self) -> dict[str, Any]:
         with self._operation:
             return deepcopy(self._manifest)
+
+    @property
+    def stored_bytes(self) -> int:
+        """Bytes referenced by the most recently published checkpoint."""
+        with self._operation:
+            return self._stored_bytes
 
     @property
     def cache_nbytes(self) -> int:
@@ -387,7 +398,7 @@ class BlockStore:
                 raise ValueError("invalid checkpoint generation path")
             if not isinstance(record["sha256"], str) or re.fullmatch(r"[0-9a-f]{64}", record["sha256"]) is None:
                 raise ValueError("invalid checkpoint digest")
-            if _integer(record["bytes"], 1) > math.prod(self._shape(key)) * 5 + 65536:
+            if _integer(record["bytes"], 1) > math.prod(self._shape(key)) * 9 + 65536:
                 raise ValueError("oversized checkpoint payload")
             error = record["quantization_max"]
             if type(error) not in (float, int) or not math.isfinite(error) or error < 0:
@@ -598,6 +609,7 @@ class BlockStore:
                 self._cache_nbytes = 0
             raise
         self._manifest = manifest
+        self._stored_bytes = sum(v["bytes"] for v in manifest["chunks"].values())
         return diagnostics
 
     def commit(
@@ -608,12 +620,15 @@ class BlockStore:
         observed: ArrayLike | None = None,
         *,
         prepare: Callable[[dict[str, Any]], None] | None = None,
+        exact_mask: ArrayLike | None = None,
     ) -> dict[str, Any]:
         """Durably replace one entire owned core and progress in one transaction.
 
         The receipt's ``quantization_max`` is the maximum absolute decoded-core
         error, not a stored/global residual or a decoded fixed-value guarantee.
-        Caller validation of the pre-encoding solve remains the acceptance gate.
+        Entries selected by a matching boolean ``exact_mask`` decode exactly. The
+        codec tries centered float32 followed by float32 relative to an anchor,
+        then uses unshifted float64 when the required values still differ.
         """
         if self.write_back and prepare is not None:
             raise ValueError("prepare observers need write_back=False")
@@ -625,6 +640,18 @@ class BlockStore:
             array = np.asarray(values)
             if array.dtype.kind not in "iuf" or array.shape != shape:
                 raise ValueError("invalid owned core shape or real dtype")
+            exact = None if exact_mask is None else np.asarray(exact_mask)
+            if exact is not None and (exact.shape != shape or exact.dtype != np.bool_):
+                raise ValueError("exact_mask must be a matching boolean array")
+            if exact is not None and (
+                isinstance(values, (list, tuple)) or array.dtype.kind in "iu" or array.dtype.itemsize > 8
+            ):
+                from field_accuracy import declared_float64
+
+                # Check the caller's original scalar values, before dtype promotion:
+                # integer 2**53+1 must never acquire a lossless binary64 receipt.
+                original = np.asarray(values, dtype=object) if isinstance(values, (list, tuple)) else array
+                declared_float64(original[exact], "exact_mask values")
             array = np.array(array, dtype=np.float64, copy=True)
             if not np.isfinite(array).all():
                 raise ValueError("nonfinite owned core values")
@@ -635,7 +662,7 @@ class BlockStore:
                     raise ValueError("observed must be a matching boolean array")
                 mask = np.packbits(support)
             if self.write_back:
-                return self._commit_pending("-".join(map(str, key)), array, mask, observed is not None, progress)
+                return self._commit_pending("-".join(map(str, key)), array, mask, observed is not None, progress, exact)
             next_manifest = deepcopy(self._manifest)
             next_manifest["progress"] = self._progress(progress)
             label = "-".join(map(str, key))
@@ -644,13 +671,7 @@ class BlockStore:
             decoded = None
             error = 0.0
             if array.any() or observed is not None:
-                with np.errstate(over="ignore", invalid="ignore"):
-                    offset = np.float64(array.mean())
-                    delta = (array - offset).astype(np.float32)
-                    restored = delta.astype(np.float64) + offset
-                    error = float(np.max(np.abs(restored - array)))
-                if not np.isfinite(delta).all() or not np.isfinite(restored).all() or not math.isfinite(error):
-                    raise ValueError("nonfinite checkpoint encoding/decoding")
+                delta, offset, error = self._encode(array, exact)
                 stream = io.BytesIO()
                 np.savez(stream, delta=delta, offset=offset, observed=mask)
                 raw = stream.getvalue()
@@ -689,23 +710,38 @@ class BlockStore:
             if payload is not None and decoded is not None:
                 self._retain(payload[0], decoded)
             # shortcut: interrupted/unreferenced generations require verified manual cleanup.
-            result = dict(
-                quantization_max=error, stored_bytes=sum(v["bytes"] for v in self._manifest["chunks"].values())
-            )
+            result = dict(quantization_max=error, stored_bytes=self.stored_bytes)
             if diagnostics is not None:
                 result.update(diagnostics)
             return result
 
     @staticmethod
-    def _encode(array: NDArray[np.float64]) -> tuple[NDArray[np.float32], float, float]:
+    def preview_core(values, exact_mask=None):
+        """Decode the same deterministic delta and offset as a commit of these inputs."""
+        array = np.array(values, dtype=np.float64, copy=True)
+        if not np.isfinite(array).all():
+            raise ValueError("nonfinite owned core values")
+        delta, offset, _ = BlockStore._encode(array, exact_mask)
+        return delta.astype(np.float64) + offset
+
+    @staticmethod
+    def _encode(array, exact):
+        required = array[exact] if exact is not None else np.empty(0, np.float64)
         with np.errstate(over="ignore", invalid="ignore"):
-            offset = np.float64(array.mean())
-            delta = (array - offset).astype(np.float32)
-            restored = delta.astype(np.float64) + offset
-            error = float(np.max(np.abs(restored - array)))
-        if not np.isfinite(delta).all() or not np.isfinite(restored).all() or not math.isfinite(error):
-            raise ValueError("nonfinite checkpoint encoding/decoding")
-        return delta, float(offset), error
+            offsets = [np.float64(array.mean())]
+            if required.size:
+                offsets.append(required[0])
+            for offset in offsets:
+                delta = (array - offset).astype(np.float32)
+                restored = delta.astype(np.float64) + offset
+                error = float(np.max(np.abs(restored - array)))
+                if math.isfinite(error) and (not required.size or np.array_equal(restored[exact], required)):
+                    return delta, float(offset), error
+        if required.size:
+            # Input was copied and checked finite before encoding. The existing
+            # three-member delta+offset layout also admits unshifted binary64.
+            return array, 0.0, 0.0
+        raise ValueError("nonfinite checkpoint encoding/decoding")
 
     def _commit_pending(
         self,
@@ -714,13 +750,14 @@ class BlockStore:
         mask: NDArray[np.uint8],
         observed: bool,
         progress: dict[str, Any],
+        exact: NDArray[np.bool_] | None,
     ) -> dict[str, Any]:
         """Write-back commit: the decoded chunk a flush will publish, held in memory."""
         progress = self._progress(progress)
         value: _Chunk | None = None
         error = 0.0
         if array.any() or observed:
-            delta, offset, error = self._encode(array)
+            delta, offset, error = self._encode(array, exact)
             delta.setflags(write=False)
             mask.setflags(write=False)
             value = (delta, offset, mask)
@@ -728,7 +765,7 @@ class BlockStore:
             self._dirty.pop(label, None)  # Keep commit order: flushes write the oldest first.
             self._dirty[label] = (value, error)
         self._pending_progress = progress
-        return dict(quantization_max=error, stored_bytes=sum(v["bytes"] for v in self._manifest["chunks"].values()))
+        return dict(quantization_max=error, stored_bytes=self.stored_bytes)
 
     @property
     def pending_chunks(self) -> int:
@@ -808,6 +845,7 @@ class BlockStore:
             _atomic_json_bytes(self.root / "CHECKPOINT.json", _json_bytes(manifest))
             with self._operation:
                 self._manifest = manifest
+                self._stored_bytes = sum(v["bytes"] for v in manifest["chunks"].values())
                 with self._cache_lock:
                     for label, entry in snapshot:
                         if label in self._dirty and self._dirty[label] is entry:

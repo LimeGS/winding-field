@@ -4,7 +4,6 @@ import hashlib
 import heapq
 import itertools
 import json
-import sqlite3
 import sys
 from collections import Counter
 from pathlib import Path
@@ -54,17 +53,8 @@ def choose_pair(points_mm, inside, lo, hi, seed):
 
 
 def iter_fibres(db):
-    connection = sqlite3.connect(f"file:{Path(db).resolve()}?mode=ro", uri=True)
-    try:
-        query = """SELECT f.id, f.annotation, b.points FROM fibers f
-                   JOIN blocks b ON b.fiber_id=f.id ORDER BY f.id,b.first_segment"""
-        for fid, blocks in itertools.groupby(connection.execute(query), key=lambda r: r[0]):
-            arrays = []
-            for _, annotation, blob in blocks:
-                arrays.append(np.frombuffer(blob, dtype="<f8").reshape(-1, 3))
-            yield int(fid), np.concatenate(arrays), json.loads(annotation)
-    finally:
-        connection.close()
+    for record in common.iter_fibre_records(db):
+        yield record["fibre_id"], record["points_xyz"], record["annotation"]
 
 
 def select_pairs(fibres, scopes, blocked, blocked_lineage, limit=5000, *, native_mm):

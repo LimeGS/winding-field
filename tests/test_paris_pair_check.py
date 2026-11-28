@@ -325,3 +325,36 @@ def test_cli_manifest_frame_and_existing_csv_fail_before_json_write(tmp_path):
         main(args + ["--csv", str(csv)])
     assert csv.read_text() == "keep me"
     assert not output.exists()
+
+
+def test_signed_labels_detect_the_reverse_order_even_when_counts_match():
+    from paris_pair_check import score_pairs
+
+    field = np.broadcast_to(-np.arange(8, dtype=float), (3, 3, 8))
+    rows, summary = score_pairs(field, metadata(), [record(b=(2, 1, 1), dw=2)])
+    assert rows[0]["prediction_continuous"] == 2 and rows[0]["signed_prediction"] == -2
+    assert summary["correct"] == 1
+    assert summary["signed_exact"] == summary["ordering_correct"] == 0
+    assert summary["signed_scored"] == summary["ordering_scored"] == 1
+
+
+def test_cli_applies_a_declared_mask_and_checks_its_identity(tmp_path):
+    from paris_pair_check import main
+    from patch_check import sha256
+
+    field = tmp_path / "field.npy"
+    mask = tmp_path / "mask.npy"
+    side = tmp_path / "field.npy.json"
+    pairs = tmp_path / "pairs.json"
+    receipt = tmp_path / "receipt.json"
+    np.save(field, np.broadcast_to(np.arange(8, dtype=float), (3, 3, 8)))
+    np.save(mask, np.zeros((3, 3, 8), bool))
+    side.write_text(json.dumps(dict(metadata(), support=mask.name, support_sha256=sha256(mask))))
+    pairs.write_text(json.dumps([record()]))
+    argv = ["--field", str(field), "--metadata", str(side), "--pairs-json", str(pairs), "--output", str(receipt)]
+    main(argv)
+    result = json.loads(receipt.read_text())
+    assert result["summary"]["covered"] == 0 and result["support_sha256"] == sha256(mask)
+    np.save(mask, np.ones((3, 3, 8), bool))
+    with pytest.raises(ValueError, match="hash mismatch"):
+        main([*argv[:-1], str(tmp_path / "changed.json")])

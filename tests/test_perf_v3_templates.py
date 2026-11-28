@@ -68,6 +68,38 @@ def test_gather_plan_reused_but_generation_is_live(tmp_path, monkeypatch):
         np.testing.assert_array_equal(rows.restrict([0, 0, 0], [1, 1, 1], lambda n: n * 2).targets, [14])
 
 
+def test_wrapped_reader_gathers_current_values_with_the_cached_store_plan(tmp_path, monkeypatch):
+    shape = (2, 2, 2)
+    rows = StencilConstraints([[0, 7, 7]], [[1, -0.25, -0.75]], shape, cache_bytes=100000)
+    box = ([0, 0, 0], [1, 1, 1])
+    plans = []
+
+    def shifted_reader(store, offset):
+        def read(flat, *, plan=None):
+            plans.append(plan)
+            values = store.nodes(flat) if plan is None else store.read_nodes_plan(plan)
+            return values + offset
+
+        read._plan_store = store
+        return read
+
+    with BlockStore(tmp_path / "field", shape, 1, {}) as store:
+        reader = shifted_reader(store, 4)
+        store.commit((1, 1, 1), np.array([[[2.0]]]), {})
+        np.testing.assert_array_equal(rows.restrict(*box, reader).targets, [6])
+        plan = rows.prepare(*box).gather_plan
+        assert plan is not None and plans[-1] is plan and rows.stats["bytes"] >= plan.nbytes
+        monkeypatch.setattr(store, "prepare_nodes", lambda flat: pytest.fail("rebuilt gather plan"))
+        store.commit((1, 1, 1), np.array([[[5.0]]]), {})
+        np.testing.assert_array_equal(rows.restrict(*box, shifted_reader(store, 8)).targets, [13])
+        assert plans[-1] is plan
+        np.testing.assert_array_equal(rows.restrict(*box, store.nodes).targets, [5])
+
+    with BlockStore(tmp_path / "different-chunk", shape, 2, {}) as other:
+        np.testing.assert_array_equal(rows.restrict(*box, shifted_reader(other, 9)).targets, [9])
+        assert plans[-1] is None
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

@@ -49,11 +49,11 @@ def test_live_exterior_targets_fixed_and_support_are_exact(tmp_path, monkeypatch
     options = case(tmp_path)
     options.update(dtype=dtype, rtol=1e-5, sweeps=3)
     shape = options["shape"]
-    # One group has an exterior-only row in the second block.
+    # From the second block, node 0 is an exterior anchor and node 1 is exterior and free.
     options["constraints"] = (
         None
         if constraint_kind == "none"
-        else StencilConstraints([[0], [5], [71]], [[1.0], [1.0], [1.0]], shape, groups=[0, 0, 0])
+        else StencilConstraints([[0], [1], [5], [71]], [[1.0]] * 4, shape, groups=[0] * 4)
     )
     original = options["load_observations"]
 
@@ -89,8 +89,9 @@ def test_live_exterior_targets_fixed_and_support_are_exact(tmp_path, monkeypatch
         np.testing.assert_array_equal(ta, tb)
     assert not np.array_equal(visits[1][0], visits[3][0], equal_nan=True)
     if constraint_kind == "consensus":
-        assert not np.array_equal(visits[1][1], visits[3][1])
-        assert len(visits[1][1]) == 3
+        for _, targets in visits[1::2]:
+            np.testing.assert_array_equal(targets[[0, 2, 3]], [-2.0, 0.0, 0.0])
+        assert visits[1][1][1] != visits[3][1][1]
     for index in (1, 2):
         np.testing.assert_array_equal(state(tmp_path / "off")[index], state(tmp_path / "on")[index])
     assert abs(state(tmp_path / "on")[1][0, 0, 0] - 2.0) < 1e-6

@@ -29,9 +29,19 @@ import scipy.sparse.linalg as spla
 import torch
 from numpy.typing import ArrayLike, NDArray
 
+from field_accuracy import declared_float64, field_error_upper, outward_field_factor
 from field_amg import assemble_free_operator
 from field_constraints import QuadraticConstraints
-from field_solver import PreparedField, _FieldOperator, solve_field
+from field_solver import (
+    PreparedField,
+    _array,
+    _field_error_factor,
+    _FieldOperator,
+    _flux_residual_norm,
+    _norm,
+    _scalar,
+    solve_field,
+)
 
 __all__ = ["solve_schwarz", "trilinear_prolongation"]
 
@@ -130,6 +140,24 @@ def _tiles(shape, chunk: int):
         yield key, low, np.minimum(low + chunk, shape)
 
 
+def _dot_parts(a: np.ndarray, b: np.ndarray) -> tuple[float, int]:
+    """A signed dot as mantissa/exponent, including products outside binary64 range."""
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        direct = float(a @ b)
+    if math.isfinite(direct) and abs(direct) >= np.finfo(float).tiny:
+        return math.frexp(direct)
+    ex = math.frexp(float(np.abs(a).max()))[1]
+    ey = math.frexp(float(np.abs(b).max()))[1]
+    scaled = float(np.ldexp(a, -ex) @ np.ldexp(b, -ey))
+    value, power = math.frexp(scaled)
+    return value, power + ex + ey
+
+
+def _dot_ratio(a: tuple[float, int], b: tuple[float, int]) -> float:
+    with np.errstate(over="ignore", under="ignore"):
+        return float(np.ldexp(a[0] / b[0], a[1] - b[1]))
+
+
 def solve_schwarz(
     target_xyz: ArrayLike,
     weights: ArrayLike,
@@ -144,6 +172,7 @@ def solve_schwarz(
     coarse_kind: Literal["trilinear", "aggregation"] = "trilinear",
     rtol: float = 1e-6,
     maxiter: int = 50,
+    field_atol: float | None = None,
     local_rtol: float | None = None,
     local_maxiter: int = 4000,
     local_preconditioner: Literal["jacobi", "amg"] = "amg",
@@ -160,7 +189,9 @@ def solve_schwarz(
     rows or reference penalty yet). ``chunk`` is the owned core per axis and ``halo`` the crop
     overlap on each side; ``coarse_factor=None`` disables the coarse level (one-level Schwarz).
     ``rtol`` bounds the free-node residual relative to the reduced right-hand side; local
-    solves default to ``rtol / 100``. Each outer iteration costs one sweep of local solves
+    solves default to ``rtol / 100``. With zero reduced RHS the residual uses an absolute threshold.
+    Optional ``field_atol`` also requires the conservative grid-path bound on maximum field error.
+    Its declared inputs must be representable in float64. Each outer iteration costs one sweep of local solves
     and one global operator application. Returns the field and a JSON-compatible receipt;
     ``converged`` is False when ``maxiter`` outer iterations do not reach ``rtol``.
 
@@ -175,33 +206,82 @@ def solve_schwarz(
         raise ValueError("coarse_factor must be an integer of at least 2 or None")
     if type(maxiter) is not int or maxiter < 0:
         raise ValueError("maxiter must be a nonnegative integer")
-    if not (isinstance(rtol, (int, float)) and math.isfinite(rtol) and rtol > 0):
-        raise ValueError("rtol must be positive and finite")
-    local_rtol = rtol / 100 if local_rtol is None else local_rtol
-    target = np.asarray(target_xyz, dtype=np.float64)
-    weight = np.asarray(weights, dtype=np.float64)
-    if target.ndim != 4 or target.shape[-1] != 3 or target.shape[:3] != weight.shape:
-        raise ValueError("target_xyz must be (Z, Y, X, 3) matching weights")
-    shape = weight.shape
+    if coarse_kind not in ("trilinear", "aggregation"):
+        raise ValueError("coarse kind must be trilinear or aggregation")
+    if local_preconditioner not in ("jacobi", "amg"):
+        raise ValueError("local_preconditioner must be jacobi or amg")
+    if (
+        type(local_maxiter) is not int
+        or local_maxiter < 0
+        or type(direct_coarse_limit) is not int
+        or direct_coarse_limit < 0
+    ):
+        raise ValueError("local_maxiter and direct_coarse_limit must be nonnegative integers")
+    if type(restricted) is not bool or type(reuse_local) is not bool:
+        raise ValueError("restricted and reuse_local must be boolean")
+    if callback is not None and not callable(callback):
+        raise ValueError("callback must be callable")
+    torch.empty(0, dtype=torch.float64, device=device)
+    rtol = _scalar(rtol, "rtol", positive=True)
+    local_rtol = _scalar(
+        max(rtol / 100, math.ulp(0.0)) if local_rtol is None else local_rtol, "local_rtol", positive=True
+    )
+    if field_atol is not None:
+        field_atol = _scalar(declared_float64(field_atol, "field_atol"), "field_atol", positive=True)
+        target_xyz = declared_float64(target_xyz, "target_xyz")
+        weights = declared_float64(weights, "weights")
+        spacing_xyz = declared_float64(spacing_xyz, "spacing_xyz")
+        lam = float(declared_float64(lam, "lam"))
+        if fixed is not None:
+            fixed = declared_float64(fixed, "fixed")
+    lam = _scalar(lam, "lam")
+    target = _array(target_xyz, "target_xyz", "cpu", dtype=torch.float64).numpy()
+    if target.ndim != 4 or target.shape[-1] != 3 or min(target.shape[:3]) < 1:
+        raise ValueError("target_xyz must have nonempty shape (Z, Y, X, 3)")
+    shape = target.shape[:3]
+    weight = _array(weights, "weights", "cpu", shape, dtype=torch.float64).numpy()
+    if (weight <= 0).any():
+        raise ValueError("weights must be strictly positive")
     if halo == 0 and any(n > chunk for n in shape):
         raise ValueError("a positive halo is required between multiple owned cores")
-    spacing = np.asarray(spacing_xyz, dtype=np.float64)
+    spacing = _array(spacing_xyz, "spacing_xyz", "cpu", (3,), dtype=torch.float64).numpy()
+    if (spacing <= 0).any():
+        raise ValueError("spacing_xyz must be strictly positive")
     n = weight.size
-    pair_array = np.zeros((0, 2), np.int64) if pairs is None else np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
-    if ((pair_array < 0) | (pair_array >= n)).any():
+    if isinstance(pairs, torch.Tensor):
+        pairs = pairs.detach().cpu().numpy()
+    raw_pairs = np.empty((0, 2), np.int64) if pairs is None else np.asarray(pairs)
+    if raw_pairs.shape in ((0,), (0, 2)):
+        raw_pairs = np.empty((0, 2), np.int64)
+    if raw_pairs.ndim != 2 or raw_pairs.shape[1] != 2 or raw_pairs.dtype.kind not in "iu":
+        raise ValueError("pairs must be an integer (M, 2) array")
+    if ((raw_pairs < 0) | (raw_pairs >= n)).any():
         raise ValueError("pair indices are outside the flat ZYX field")
-    pair_array = pair_array[pair_array[:, 0] != pair_array[:, 1]]
+    pair_array = raw_pairs[raw_pairs[:, 0] != raw_pairs[:, 1]].astype(np.int64, copy=False)
     if not lam:
         pair_array = pair_array[:0]
+    # Uniform changes of energy units leave both the solution and relative residual unchanged.
+    # Keep ordinary inputs untouched and avoid demoting a weak coefficient into subnormals.
+    lam = lam if len(pair_array) else 0.0
+    exponent = math.frexp(max(float(weight.max()), lam))[1] - 1
+    smallest = min(float(weight.min()), lam) if lam else float(weight.min())
+    if abs(exponent) < 330 or (exponent > 0 and math.frexp(smallest)[1] - exponent < -1021):
+        exponent = 0
+    if exponent:
+        weight = np.ldexp(weight, -exponent)
+        lam = math.ldexp(lam, -exponent)
 
     fixed_values = np.zeros(shape)
     mask = np.zeros(shape, dtype=bool)
     if fixed is not None:
-        declared = np.asarray(fixed, dtype=np.float64)
-        if declared.shape != shape or np.isinf(declared).any():
-            raise ValueError("fixed must be a finite-or-NaN ZYX array matching weights")
+        declared = _array(fixed, "fixed", "cpu", shape, allow_nan=True, dtype=torch.float64).numpy()
         mask = np.isfinite(declared)
         fixed_values[mask] = declared[mask]
+    x = (
+        np.zeros(n)
+        if initial is None
+        else _array(initial, "initial", "cpu", shape, dtype=torch.float64).numpy().flatten()
+    )
     gauge: dict[str, Any] = dict(kind="fixed", count=int(mask.sum()))
     if not mask.any():
         mask.flat[0] = True  # The global zero gauge stays fixed in every local solve.
@@ -212,7 +292,8 @@ def solve_schwarz(
     pairs_t = torch.as_tensor(pair_array) if len(pair_array) else None
     operator = _FieldOperator(w_t, pairs_t, float(lam))
     mask_t = torch.as_tensor(mask)
-    b_t = operator.rhs(torch.as_tensor(target), spacing.tolist())
+    target_t = torch.as_tensor(target)
+    b_t = operator.rhs(target_t, spacing.tolist())
     b_t -= operator.matvec(torch.as_tensor(fixed_values))
     b_t[mask_t] = 0
     b = b_t.numpy().ravel()
@@ -222,22 +303,50 @@ def solve_schwarz(
         out[mask.ravel()] = 0
         return out
 
-    scale = float(np.linalg.norm(b)) or 1.0
+    if not np.isfinite(operator.diagonal.numpy()).all() or not np.isfinite(b).all():
+        raise ValueError("nonfinite global operator or reduced right-hand side")
+    rhs_norm = _norm(b_t)
+    if not math.isfinite(rhs_norm):
+        raise ValueError("reduced right-hand side norm is outside float64 range")
+    x[mask.ravel()] = 0
+    r = b - matvec(x)
+    free_count = n - int(mask.sum())
+    factor = None
+    if field_atol is not None:
+        minimum = min((float(w.min()) for _, _, w in operator.edges if w.numel()), default=float(weight.min()))
+        if minimum <= 0 and free_count:
+            raise ValueError("positive grid edge not representable for field_atol")
+        # The exact arithmetic mean of two positive nodal weights is at least their minimum.
+        factor = outward_field_factor(_field_error_factor(shape, free_count, float(weight.min()), has_fixed=True))
+        if factor and rhs_norm:
+            local_rtol = min(local_rtol, max(field_atol / factor / rhs_norm / 100, math.ulp(0.0)))
+
+    def measure(residual):
+        norm = _norm(torch.from_numpy(residual))
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            physical_norm = float(np.ldexp(norm, exponent))
+        relative = norm / rhs_norm if rhs_norm else physical_norm
+        bound = None if factor is None else (0.0 if norm == 0 else norm * factor)
+        accepted = relative <= rtol and (field_atol is None or bound <= field_atol)
+        return relative, physical_norm, bound, accepted
+
+    relative, physical_norm, bound, accepted = measure(r)
+    need_work = not accepted and maxiter > 0
     setup_started = time.perf_counter()
     coarse = None
-    if coarse_factor is not None:
+    if coarse_factor is not None and need_work:
         matrix = assemble_free_operator(weight, mask, pairs=pair_array if len(pair_array) else None, lam=float(lam))
         coarse = _Coarse(matrix, shape, mask, coarse_factor, direct_coarse_limit, coarse_kind)
         del matrix
     coarse_seconds = time.perf_counter() - setup_started
 
-    tiles = list(_tiles(shape, chunk))
+    tiles = list(_tiles(shape, chunk)) if need_work else []
     shape_a = np.array(shape)
-    flat_index = np.arange(n).reshape(shape)
+    flat_index = np.arange(n).reshape(shape) if need_work and len(pair_array) else None
     stats = dict(local_solves=0, local_iterations=0, local_seconds=0.0, nonconverged=0)
     workspaces: dict[tuple[int, ...], PreparedField] = {}
-    endpoints = [np.stack(np.unravel_index(pair_array[:, j], shape), axis=1) for j in (0, 1)]
-    position = np.full(n, -1, np.int64)
+    endpoints = [np.stack(np.unravel_index(pair_array[:, j], shape), axis=1) for j in (0, 1)] if need_work else []
+    position = np.empty(n if need_work and len(pair_array) else 0, np.int64)
 
     def sweep(field: np.ndarray) -> np.ndarray:
         """One 8-colour sweep of exact-Dirichlet local solves, in place on the full field."""
@@ -261,6 +370,7 @@ def solve_schwarz(
                 reference_weight: Any = 0.0
                 rows: QuadraticConstraints | None = None
                 if len(pair_array):
+                    assert flat_index is not None
                     inside = [np.all((c >= lo) & (c < hi), axis=1) for c in endpoints]
                     local_index = flat_index[crop].ravel()
                     position[local_index] = np.arange(local_index.size)
@@ -346,56 +456,91 @@ def solve_schwarz(
         z[mask.ravel()] = 0
         return z
 
-    x = np.zeros(n) if initial is None else np.asarray(initial, dtype=np.float64).reshape(-1) - fixed_values.ravel()
-    x[mask.ravel()] = 0
-    r = b - matvec(x)
-    history = [float(np.linalg.norm(r)) / scale]
+    history = [relative]
     reason = "maxiter"
-    iterations = 0
-    sweeps = 0
-    if history[-1] <= rtol:
-        reason = "converged"
-    else:
+    iterations = sweeps = 0
+    p = None
+    previous_r = r
+    previous_rz = (0.0, 0)
+    while not accepted and iterations < maxiter:
         z = precondition(x, r)
         sweeps += 1
-        p = z.copy()
-        rz = float(r @ z)
-        for _ in range(maxiter):
-            q = matvec(p)
-            curvature = float(p @ q)
-            if not math.isfinite(curvature) or curvature <= 0 or not math.isfinite(rz):
+        rz = _dot_parts(r, z)
+        if rz[0] <= 0 or not math.isfinite(rz[0]):
+            reason = "breakdown"
+            break
+        if p is None:
+            p = z.copy()
+        else:
+            beta = _dot_ratio(_dot_parts(z, r - previous_r), previous_rz)
+            if not math.isfinite(beta):
                 reason = "breakdown"
                 break
-            alpha = rz / curvature
-            x += alpha * p
-            r_old = r
-            r = r - alpha * q
-            iterations += 1
-            history.append(float(np.linalg.norm(r)) / scale)
-            if callback is not None:
-                callback(dict(iteration=iterations, relative_residual=history[-1]))
-            if history[-1] <= rtol:
-                reason = "converged"
-                break
-            z = precondition(x, r)
-            sweeps += 1
-            next_rz = float(r @ z)
-            beta = float(z @ (r - r_old)) / rz
             p = z + beta * p
-            rz = next_rz
-    residual = float(np.linalg.norm(b - matvec(x))) / scale
-    converged = reason == "converged" and residual <= 10 * rtol
+        q = matvec(p)
+        curvature = _dot_parts(p, q)
+        if curvature[0] <= 0 or not math.isfinite(curvature[0]):
+            reason = "breakdown"
+            break
+        alpha = _dot_ratio(rz, curvature)
+        if not math.isfinite(alpha):
+            reason = "breakdown"
+            break
+        x += alpha * p
+        previous_r, previous_rz = r, rz
+        r = r - alpha * q
+        iterations += 1
+        relative, physical_norm, bound, accepted = measure(r)
+        if accepted or iterations == maxiter:
+            # A recurrence may drift. Reconsider the assembled field and restart the direction
+            # if more work is required, retaining the caller's original sweep budget.
+            r = b - matvec(x)
+            relative, physical_norm, bound, accepted = measure(r)
+            p = None
+        history.append(relative)
+        if callback is not None:
+            callback(dict(iteration=iterations, relative_residual=relative))
+    relative, physical_norm, bound, converged = measure(b - matvec(x))
+    history[-1] = relative
     field = (x.reshape(shape) + fixed_values).copy()
     field[mask] = fixed_values[mask]
+    field_residual_norm = field_residual_upper = None
+    max_anchor_error = None
+    if field_atol is not None:
+        max_anchor_error = float(np.max(np.abs(field[mask] - fixed_values[mask]), initial=0.0))
+        checked, upper = _flux_residual_norm(
+            operator, target_t, spacing, torch.from_numpy(field), mask_t, roundoff=True, nodal_weights=w_t
+        )
+        bound = field_error_upper(factor, upper)
+        with np.errstate(over="ignore", under="ignore"):
+            field_residual_norm = float(np.ldexp(checked, exponent))
+            field_residual_upper = float(np.ldexp(upper, exponent))
+        converged = relative <= rtol and max_anchor_error == 0 and math.isfinite(bound) and bound <= field_atol
+        if relative <= rtol and not converged:
+            reason = "field_accuracy"
+    with np.errstate(over="ignore", under="ignore"):
+        physical_scale = float(np.ldexp(rhs_norm, exponent)) if rhs_norm else 1.0
     receipt = dict(
         converged=converged,
         reason="converged" if converged else reason,
+        convergence_criterion="residual" if field_atol is None else "residual_and_field_error_bound",
         iterations=iterations,
         sweeps=sweeps,
-        relative_residual=residual,
-        residual_history=history,
+        relative_residual=relative if math.isfinite(relative) else None,
+        residual_norm=physical_norm if math.isfinite(physical_norm) else None,
+        residual_scale=physical_scale if math.isfinite(physical_scale) else None,
+        field_residual_norm=field_residual_norm
+        if field_residual_norm is not None and math.isfinite(field_residual_norm)
+        else None,
+        field_residual_upper=field_residual_upper
+        if field_residual_upper is not None and math.isfinite(field_residual_upper)
+        else None,
+        field_atol=field_atol,
+        field_error_bound=bound if max_anchor_error == 0 and bound is not None and math.isfinite(bound) else None,
+        max_anchor_error=max_anchor_error,
+        residual_history=[v if math.isfinite(v) else None for v in history],
         gauge=gauge,
-        tiles=len(tiles),
+        tiles=len(tiles) if need_work else math.prod(math.ceil(size / chunk) for size in shape),
         chunk=chunk,
         halo=halo,
         coarse=None

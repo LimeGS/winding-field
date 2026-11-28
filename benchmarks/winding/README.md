@@ -72,6 +72,17 @@ pairs to their plan; the plan/audit binds the original AFV. The balanced split i
 validated against that AFV when supplied. Without a split, an `all` case checks
 selected IDs against the AFV database and reports reserved diagnostics as not
 evaluated. Missing human references are not replaced by predictions or fake labels.
+A reserved table also requires evidence about the candidate fit. Its sidecar can
+supply `fibre_fit` with an `audit` path relative to the sidecar, the file's
+`sha256`, and `ids_key` selecting `pair_fibre_ids`, `fibre_ids`, or the nodal whole-reference
+key `used_fibre_ids` in that audit.
+The audit records the contributing IDs, `production: false`, the AFV SHA-256
+and `split_assignment_sha256` (the validated split's semantic `manifest_sha256`).
+The evaluator checks that every contributing ID belongs to the case's training
+partition. For a production fit, a different split or a historical field lacking
+this provenance, the full-population tables remain available. The reserved
+tables are empty and the receipts explain why. An altered audit fails preflight.
+
 The case is supplied by the benchmark curator,
 independently of candidate scores. Changing its hashes/population creates a
 different case, not another result on the same benchmark.
@@ -100,7 +111,7 @@ preserving those identities; do not recreate a selection after seeing errors.
 The NPY must contain a numeric ZYX scalar volume. The JSON sidecar supplies
 `field_sha256`, `frame`, `origin_xyz`, positive `spacing_xyz`, `shape_zyx`,
 `voxel_um`, and `step`. Frame/units/calibration must match the case; no score-based rescaling or
-offset fitting occurs. Nonfinite values are allowed only outside explicit support.
+offset fitting occurs. Version 2 requires the candidate to declare its unit. Nonfinite values are allowed only outside explicit support.
 
 An optional `solver` receipt is respected: if present, `converged` must be true.
 If `pilot_gate_status` is present, it must be `PASS`. An absent solver receipt
@@ -115,6 +126,9 @@ of producers. Numerical success never certifies physical sheet identity.
   selection order; unavailable values remain NaN.
 - `SUMMARY.json` / `TABLES.md`: all-fibre and reserved tables, human separation,
   constant and 0.1-compressed controls, and independent interpolation checks.
+  Relative winding labels also produce a signed count and an ordering score.
+  Ordering uses the label direction as supplied and excludes tied labels;
+  magnitude accuracy remains comparable to historical tables.
 - `MANIFEST.json`: output-file hashes. Inputs are rehashed before success.
 
 ## Optional CT/winding pictures
@@ -155,3 +169,34 @@ The evaluator reuses solver-free helpers in `src/` (`common`, `patch_check`,
 predictions from any producer that satisfies the case's frame/units contract.
 The project's current producer runner is `tools/run_coherence.py`; generating
 fields and evaluating them remain separate operations.
+
+## Schwarz numerical and physical measurements
+
+Run these from the core repository. Precision and throughput exercise the disk-backed solver directly. Each run writes a new JSON file with the configuration and measurements.
+
+| Driver | Measurement |
+|---|---|
+| [schwarz_precision.py](schwarz_precision.py) | Two anchored blocks with fractional crossing pairs against a separately assembled dense FP64 least-squares solution. Reports the largest error before encoding, after decoding, and from the codec alone. |
+| [schwarz_throughput.py](schwarz_throughput.py) | Configurable grid, actual coarse and local solves, checkpoint I/O and analytic field error. CUDA timings synchronize the device. Reports peak allocated and reserved PyTorch memory. |
+| [compare_schwarz_tiles.py](compare_schwarz_tiles.py) | Two production CLI solve paths on the same frozen prepared volume and shared prior. Measures raw and phase-aligned error against a global SciPy reference, coverage and free-node residual. Optional independently annotated sheets supply physical distances. |
+| [schwarz_trace_holdout.py](schwarz_trace_holdout.py) | Removes complete streamline IDs before fitting the prior and both routes. Reports field variation along the held-out automatic traces, with coverage on source-supported vertices. |
+
+For precision, select the actual device and kernel. Use the throughput driver for accelerator timings at a representative volume and pair count. Check each device with the same tolerances, sweeps and kernel settings. The throughput driver's module documentation includes an eight-block 256³ example and its memory budgets.
+
+```sh
+python benchmarks/winding/schwarz_precision.py --device cpu --output precision-cpu.json
+python benchmarks/winding/schwarz_precision.py --device cuda:0 --kernel eager --output precision-gpu.json
+```
+
+For the route comparison, point `PYTHONPATH` to this checkout's `src` and the CLI checkout's `src` and install their numerical dependencies. The small-ROI experiment uses a manually staged pair of overlapping tiles and the CLI's field solve and overlap merge. `--cli-source-archive` optionally binds the two CLI source files to the ZIP containing their revision. Both drivers accept a prepared case with its CT metadata, frozen predictor maps and fibre database.
+
+```sh
+python benchmarks/winding/compare_schwarz_tiles.py --prepared "$PREPARED" --output route-results --schwarz-sweeps 1 4 8
+python benchmarks/winding/schwarz_trace_holdout.py --prepared "$PREPARED" --output holdout-results --count 6 --seed 17
+```
+
+The surface reference must use the same world frame and CT metadata checksum as the prepared data. Set its signed wrap levels and phase anchor independently of the two predictions. Each sample records a physical XYZ position, unit normal and measured half-gap. The summary retains uncovered samples in the all-sample coverage and half-gap rates. Automatically traced curves evaluate consistency with a predictor that also informed the solve. A physical sheet-identity result requires independent annotations.
+
+For the Paris4 CT case, [paris4_trace_case.py](paris4_trace_case.py) prepares the acquired CT crop, freezes the independent trace selection in its native frame, and scores the same supported level crossings across all configurations. Each command accepts a new output path.
+
+The optional end-to-end surface control runs the actual CLI solve and merge on a volume with known planes. With the CLI on the same import path, run `python -m pytest -q benchmarks/winding/cli_surface_check.py`. The core-only suite exercises the independent distances, coverage and gauge calculations separately.

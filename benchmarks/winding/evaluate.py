@@ -3,7 +3,6 @@
 
 import argparse
 import gzip
-import hashlib
 import json
 import platform
 import sqlite3
@@ -28,6 +27,29 @@ from dataset_config import frame as validate_frame
 from dataset_config import load_dataset, native_to_world, positive, xyz
 
 
+def verify_reserved_population(reserved, split, meta, metadata_path, inputs):
+    if reserved is None:
+        return None, "No reserved population requested."
+    if meta.get("production") is True:
+        return None, "Production fit used all eligible fibres; no held-out claim."
+    evidence = evaluation_split.read_fibre_fit(meta, metadata_path)
+    if evidence is None:
+        return None, "Candidate has no fitted-fibre provenance; no held-out claim."
+    path, audit, ids = evidence
+    inputs["candidate_fit"] = dict(path=str(path), sha256=meta["fibre_fit"]["sha256"], bytes=path.stat().st_size)
+    if audit.get("production") is not False:
+        return None, "Candidate fit did not establish a train-only population."
+    if (
+        audit.get("afv_sha256") != inputs["afv"]["sha256"]
+        or audit.get("split_assignment_sha256") != split["manifest_sha256"]
+    ):
+        return None, "Candidate fitting AFV or split differs from the case; no held-out claim."
+    training = {row["fibre_id"] for row in split["fibres"] if row["split"] == "train"}
+    if ids - training:
+        return None, "Fitted fibres overlap the reserved population or are absent from its split; no held-out claim."
+    return reserved, "Fitted fibre IDs agree with the case AFV and its frozen train-only split."
+
+
 def load_inputs(args):
     case = json.loads(args.case.read_text())
     if case.get("schema") not in ("winding-benchmark-case-v1", "winding-benchmark-case-v2"):
@@ -38,9 +60,7 @@ def load_inputs(args):
         raise ValueError("case must declare all or all_and_reserved population")
     if type(case.get("synthetic", False)) is not bool:
         raise ValueError("synthetic case flag must be boolean")
-    step = float(case["step"])
-    if not np.isfinite(step) or step <= 0:
-        raise ValueError("case scale must be positive and finite")
+    step = positive(case["step"], "case scale")
     inputs = {}
     paths = {}
     names = ["selection", "plan", "seal", "audit", "afv"]
@@ -101,13 +121,13 @@ def load_inputs(args):
             if population == "all_and_reserved"
             else None
         )
-        del split
     else:
         if population != "all":
             raise ValueError("reserved diagnostics require an identity-bound split")
         with closing(sqlite3.connect(paths["afv"].as_uri() + "?mode=ro", uri=True)) as db:
             known_ids = {r[0] for r in db.execute("SELECT id FROM fibers")}
         reserved = None
+        split = None
     with gzip.open(paths["selection"], "rt") as stream:
         rows = json.load(stream)[case["scope"]]
     if len(rows) != case["expected_selected"] or not rows:
@@ -130,21 +150,35 @@ def load_inputs(args):
         lo, hi = bench.BINS[bin_index]
         if coordinates.shape != (2, 3) or not np.isfinite(coordinates).all() or not lo <= row["span_mm"] < hi:
             raise ValueError("invalid selected coordinates or arclength bin")
-    human = json.loads(paths["human"].read_text())["methods"][case["human_method"]]["rows"] if "human" in paths else []
+    human = []
+    if "human" in paths:
+        reference = json.loads(paths["human"].read_text())
+        method = reference["methods"][case["human_method"]]
+        human = method["rows"]
+        for entry in (reference, method, *human):
+            if "frame" in entry and entry["frame"] != case["frame"]:
+                raise ValueError("human reference and case frames differ")
     if len(human) != case["expected_human"]:
         raise ValueError("human development control population changed")
     meta = json.loads(args.metadata.read_text())
     field_hash = bench.sha256(args.field)
     if field_hash != meta["field_sha256"]:
         raise ValueError("candidate field hash mismatch")
-    if meta["frame"] != case["frame"] or not np.isclose(meta["step"], step, rtol=1e-12, atol=0):
+    if meta["frame"] != case["frame"] or not np.isclose(
+        positive(meta["step"], "candidate step"), step, rtol=1e-12, atol=0
+    ):
         raise ValueError("candidate frame/scale differs from case; no refitting is permitted")
-    if "voxel_um" in meta and not np.isclose(meta["voxel_um"], unit, rtol=1e-12, atol=0):
+    if case["schema"] == "winding-benchmark-case-v2" and "voxel_um" not in meta:
+        raise ValueError("v2 candidate must declare voxel_um")
+    if "voxel_um" in meta and not np.isclose(
+        positive(meta["voxel_um"], "candidate voxel_um"), unit, rtol=1e-12, atol=0
+    ):
         raise ValueError("candidate world units differ from case")
     if "solver" in meta and meta["solver"].get("converged") is not True:
         raise ValueError("candidate declares a nonconverged solver")
     if meta.get("pilot_gate_status", "PASS") != "PASS":
         raise ValueError("candidate declares a failed pilot gate")
+    reserved, population_authority = verify_reserved_population(reserved, split, meta, args.metadata, inputs)
     field = np.load(args.field, mmap_mode="r", allow_pickle=False)
     origin, spacing = np.asarray(meta["origin_xyz"], float), np.asarray(meta["spacing_xyz"], float)
     if (
@@ -158,25 +192,9 @@ def load_inputs(args):
         or (spacing <= 0).any()
     ):
         raise ValueError("invalid candidate XYZ/ZYX grid")
-    declared_support = any(meta.get(key) is not None for key in ("support", "support_sha256", "support_array_sha256"))
-    if (case.get("requires_support") or declared_support or args.support_sha256) and args.support is None:
-        raise ValueError("case/candidate requires an explicit support mask")
-    support = None if args.support is None else np.load(args.support, mmap_mode="r", allow_pickle=False)
-    if support is not None and (support.shape != field.shape or support.dtype.kind != "b"):
-        raise ValueError("support must be a matching boolean array")
-    if support is not None:
-        expected_file = [v for v in (args.support_sha256, meta.get("support_sha256")) if v is not None]
-        expected_array = meta.get("support_array_sha256")
-        if not expected_file and expected_array is None:
-            raise ValueError("support needs a declared hash in metadata or --support-sha256")
-        actual = bench.sha256(args.support)
-        if any(expected != actual for expected in expected_file):
-            raise ValueError("candidate support file hash mismatch")
-        if (
-            expected_array is not None
-            and hashlib.sha256(np.ascontiguousarray(support).tobytes()).hexdigest() != expected_array
-        ):
-            raise ValueError("candidate support array hash mismatch")
+    if case.get("requires_support") and args.support is None:
+        raise ValueError("case requires an explicit support mask")
+    support = paris_pair_check.load_support(meta, args.support, field.shape, expected_file_sha256=args.support_sha256)
     invalid = ~np.isfinite(field)
     if (invalid if support is None else invalid & support).any():
         raise ValueError("nonfinite field values in declared support")
@@ -208,6 +226,7 @@ def load_inputs(args):
         selected=len(rows),
         reserved_selected=sum(r["fiber_id"] in reserved for r in rows) if reserved is not None else None,
         population=population,
+        population_authority=population_authority,
         voxel_um=unit,
         native_to_world=transform,
         human_eligible=len(human),
@@ -269,9 +288,7 @@ def evaluate(inputs, output):
             for r, e in zip(rows, errors)
         ]
         human_field = field * factor if factor != 1 else field
-        if support is not None:
-            human_field = np.where(support, human_field, np.nan)
-        _, human = paris_pair_check.score_pairs(human_field, meta, inputs["human"])
+        _, human = paris_pair_check.score_pairs(human_field, meta, inputs["human"], support=support)
         methods[name] = dict(
             all=bench.summarize(compact),
             reserved=bench.summarize([r for r in compact if r["fiber_id"] in inputs["reserved"]])
@@ -284,6 +301,7 @@ def evaluate(inputs, output):
         status="PASS_EVALUATED",
         synthetic=inputs["case"].get("synthetic", False),
         scope=inputs["case"]["scope"],
+        population_authority=inputs["receipt"]["population_authority"],
         methods=methods,
         independent_interpolation=dict(
             points=2 * len(rows),
@@ -306,6 +324,7 @@ def evaluate(inputs, output):
 
 def write_tables(output, result):
     lines = ["# Artifact benchmark", "", f"Scope: `{result['scope']}`", ""]
+    lines += [result["population_authority"], ""]
     if result.get("synthetic", False):
         lines += ["Synthetic demonstration only — no real scroll data or human annotations.", ""]
     for name, method in result["methods"].items():
@@ -326,7 +345,8 @@ def write_tables(output, result):
         h = method["human"]
         label = "Synthetic separation control" if result.get("synthetic", False) else "Human control"
         lines.append(
-            f"{label}: {h['correct']}/{h['eligible']} correct; {h['covered']} covered.\n"
+            f"{label}: {h['correct']}/{h['eligible']} correct in separation magnitude; {h['covered']} covered. "
+            f"Signed order correct on {h['ordering_correct']}/{h['ordering_scored']} scored non-tied labels.\n"
             if h["scored"]
             else f"{label}: not evaluated; {h['covered']}/{h['eligible']} covered.\n"
         )

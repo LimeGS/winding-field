@@ -233,3 +233,334 @@ def test_operator_checks_csr_invariants_without_the_global_torch_flag():
     with pytest.raises(RuntimeError, match="out of bounds"):
         _check_csr(good.indptr, good.indices, (50, 10))
     assert not torch.sparse.check_sparse_tensor_invariants.is_enabled()
+
+
+@pytest.mark.parametrize("labels", [[0.5, 1.5], [True, 0], np.array([2**63, 1], dtype=np.uint64)])
+def test_group_ids_checked_before_narrowing_in_dense_and_template_paths(labels):
+    from scipy.sparse import eye
+
+    from constraint_templates import StencilConstraints
+
+    m = impl()
+    positions = [[0, 0, 0], [1, 0, 0]]
+    args = positions, labels, [1, 1], [0] * 3, [1] * 3, [2] * 3
+    for build in (m.consensus_constraints, StencilConstraints.consensus):
+        with pytest.raises(ValueError, match="integer|int64"):
+            build(*args)
+    with pytest.raises(ValueError, match="integer|int64"):
+        m.QuadraticConstraints(eye(2), groups=labels)
+    largest = np.array([np.iinfo(np.int64).max] * 2, dtype=np.uint64)
+    accepted = m.QuadraticConstraints(eye(2), groups=largest)
+    np.testing.assert_array_equal(accepted.groups, [0, 0])
+
+
+def test_constant_anchor_witnesses_ignore_zero_mass_and_roundoff_in_interpolation():
+    from scipy.sparse import csr_matrix
+
+    m = impl()
+    c = m.QuadraticConstraints(
+        csr_matrix([[1, -1], [2, 0], [1, 0], [0, 1], [3, 0]]), weights=[1, 0, 2, 3, 1], groups=[-1, -1, 0, 0, 1]
+    )
+    assert not c.anchors_constant and np.isinf(c.constant_anchor_resistance(1))
+    # Distinct signed sums lift the constant even though both rows share a center.
+    grouped = m.QuadraticConstraints(csr_matrix([[1, 0], [0, 2]]), weights=[1, 4], groups=[3, 3])
+    assert grouped.anchors_constant
+    assert grouped.constant_anchor_resistance(0) == pytest.approx(1 + 1 / 4)
+    tiny = m.QuadraticConstraints(csr_matrix([[1e-10, 0]]), weights=2)
+    assert tiny.anchors_constant
+    assert tiny.constant_anchor_resistance(0) == pytest.approx(1 / (2 * 1e-20))
+    pair = m.pair_constraints([[0.173, 0.859, 0.332]], [[0.823, 0.285, 0.029]], [0] * 3, [1] * 3, [2] * 3)
+    assert not pair.anchors_constant
+
+
+def test_float32_constraint_anchor_survives_conversion_or_errors_explicitly():
+    from scipy.sparse import csr_matrix
+
+    m = impl()
+    for coefficient, weight, message in [(1.0, 1e-50, "weight"), (1e-50, 1.0, "coefficient")]:
+        c = m.QuadraticConstraints(csr_matrix([[coefficient]]), weights=weight)
+        with pytest.raises(ValueError, match=message):
+            c.operator("cpu", np.float32)
+    ignored = m.QuadraticConstraints(csr_matrix([[1e-50]]), weights=0)
+    assert ignored.operator("cpu", np.float32).matvec(torch.ones(1)).item() == 0
+    for dtype, scalar in [(np.float32, 1e-40), (np.float64, 1e-310)]:
+        centered = m.QuadraticConstraints(csr_matrix(np.eye(2)), weights=[scalar, scalar], groups=[0, 0])
+        np.testing.assert_allclose(centered.diagonal / scalar, [0.5, 0.5], atol=1e-12)
+        op = centered.operator("cpu", dtype)
+        np.testing.assert_array_equal(op.matvec(torch.from_numpy(np.ones(2, dtype=dtype))).numpy(), [0, 0])
+
+
+def test_huber_convergence_checks_returned_field_and_reports_outer_budget():
+    from scipy.sparse import csr_matrix
+
+    m = impl()
+    shape = (1, 1, 2)
+    delta, epsilon = 1e-5, 1e-9
+    targets = np.array([0, 0, 0, 1])
+    constraints = m.QuadraticConstraints(csr_matrix([[0, 1]] * 4), targets=targets)
+    opts = dict(
+        constraints=constraints,
+        robust_delta=delta,
+        rtol=1e-12,
+        dtype="float64",
+        fixed=np.array([0, np.nan]).reshape(shape),
+    )
+    for budget in (2, 100):
+        field, info = m.solve_with_relations(
+            np.zeros((*shape, 3)), np.full(shape, epsilon), outer_iterations=budget, **opts
+        )
+        x = field.ravel()[1]
+        score = abs(epsilon * x + np.clip(x - targets, -delta, delta).sum())
+        assert info["residual_norm"] == pytest.approx(score, abs=2e-20)
+        assert info["inner_converged"]
+        if budget == 2:
+            assert not info["converged"] and info["reason"] == "outer_iteration_limit"
+            assert info["relative_residual"] > opts["rtol"]
+        else:
+            assert info["converged"] and info["relative_residual"] <= opts["rtol"]
+            assert x == pytest.approx(delta / (3 + epsilon), abs=1e-12)
+    # The fixed node and positive edge weights give a uniform bound for Huber as well.
+    strict, strict_info = m.solve_with_relations(
+        np.zeros((*shape, 3)), np.full(shape, epsilon), field_atol=1e-7, outer_iterations=100, **opts
+    )
+    assert strict_info["converged"] and strict_info["field_error_bound"] <= 1e-7
+    assert abs(strict.ravel()[1] - delta / (3 + epsilon)) <= strict_info["field_error_bound"] + 1e-19
+    with pytest.raises(ValueError, match="absolute Huber or hinge"):
+        m.solve_with_relations(
+            np.zeros((*shape, 3)), np.full(shape, epsilon), field_atol=1e-7, **{**opts, "fixed": None}
+        )
+
+
+def test_weighted_huber_location_and_factors_match_actual_centered_scores():
+    from scipy.sparse import eye
+
+    m = impl()
+    c = m.QuadraticConstraints(
+        eye(6), targets=[0, 0, 0, 0, 0, 2], weights=[3, 2, 1, 0, 1, 2], groups=[4, 4, 4, 4, 9, -1]
+    )
+    # In group 4, the inliers at 0,1 have weights 3,2, the outlier at 100 has weight 1.
+    # With delta=2 the group center solves 3*c+2*(c-1)-2=0, yielding c=4/5.
+    x = np.array([0.0, 1.0, 100.0, -5.0, 8.0, 9.0])
+    weighted, factors = c.robust_weights(x, 2)
+    expected = np.array([-0.8, 0.2, 99.2, -5.8, 0, 7])
+    np.testing.assert_allclose(factors, np.minimum(1, 2 / np.maximum(abs(expected), 2)))
+    np.testing.assert_allclose(weighted.weights * weighted.residual(x), c.weights * np.clip(expected, -2, 2))
+
+
+def test_absolute_hinge_boundary_converges_before_the_inactive_surrogate_can_repin():
+    from scipy.sparse import csr_matrix
+
+    m = impl()
+    shape = (1, 1, 2)
+    relation = m.QuadraticConstraints(csr_matrix([[1, 0]]), targets=1.0)
+    result, info = m.solve_with_relations(
+        np.zeros((*shape, 3)), np.ones(shape), separation=relation, dtype="float64", rtol=1e-12
+    )
+    assert info["converged"] and info["residual_norm"] < 1e-12
+    assert result.ravel()[0] >= 1 - 1e-12
+    assert result.ravel()[1] == pytest.approx(result.ravel()[0])
+
+
+@pytest.mark.parametrize(
+    ("anchor", "expected"),
+    [("invariant", [0, 1]), ("reference", [2 / 3, 4 / 3]), ("absolute_quadratic", [8 / 3, 7 / 3])],
+)
+def test_hinge_field_budget_uses_only_the_persistent_quadratic_anchor(anchor, expected):
+    from scipy.sparse import csr_matrix
+
+    m = impl()
+    shape = (1, 1, 2)
+    opts = {}
+    if anchor == "invariant":
+        separation = m.QuadraticConstraints(csr_matrix([[-1, 1]]), targets=2)
+    elif anchor == "reference":
+        opts["reference"] = np.zeros(shape)
+        opts["reference_weight"] = np.array([1, 0]).reshape(shape)
+        separation = m.QuadraticConstraints(csr_matrix([[0, 1]]), targets=2)
+    else:
+        opts["constraints"] = m.QuadraticConstraints(csr_matrix([[0, 1]]), targets=2)
+        separation = m.QuadraticConstraints(csr_matrix([[1, 0]]), targets=3)
+    field, info = m.solve_with_relations(
+        np.zeros((*shape, 3)),
+        np.ones(shape),
+        separation=separation,
+        field_atol=1e-9,
+        dtype="float64",
+        rtol=1e-10,
+        **opts,
+    )
+    assert info["converged"] and info["field_error_bound"] <= 1e-9
+    assert info["convergence_criterion"] == "nonlinear_residual_and_field_error_bound"
+    assert np.max(abs(field.ravel() - expected)) <= info["field_error_bound"] + 1e-14
+
+
+def test_nonlinear_bound_accounts_for_rounding_of_returned_dirichlet_value():
+    from scipy.sparse import csr_matrix
+
+    m = impl()
+    shape = (1, 1, 2)
+    pin = 1 + 2**-26
+    term = m.QuadraticConstraints(csr_matrix([[-1, 1]]), targets=0)
+    field, info = m.solve_with_relations(
+        np.zeros((*shape, 3)),
+        np.ones(shape),
+        fixed=np.array([pin, np.nan]).reshape(shape),
+        constraints=term,
+        robust_delta=1.0,
+        field_atol=1e-10,
+        outer_iterations=2,
+        dtype="float32",
+    )
+    assert not info["converged"]
+    assert info["field_anchor_error"] == pin - field.ravel()[0].item()
+    assert info["field_error_bound"] is None and info["reason"] == "anchor_precision"
+    assert info["max_anchor_error"] == info["field_anchor_error"] > info["field_atol"]
+
+
+def test_huber_interval_contains_true_profiled_gradient_even_for_an_inexact_trial_center():
+    from scipy.sparse import eye
+
+    m = impl()
+    shape = (1, 1, 3)
+    x = np.array([0.0, 1.0, 100.0]).reshape(shape)
+    rows = m.QuadraticConstraints(eye(3), weights=[3, 2, 1], groups=[0, 0, 0])
+    objective = m._RelationObjective(
+        np.zeros((*shape, 3)),
+        np.ones(shape),
+        (1, 1, 1),
+        rows,
+        None,
+        2,
+        {"fixed": np.array([0, np.nan, np.nan]).reshape(shape), "field_atol": 1e-4},
+    )
+    # Weighted Huber center is 4/5. Free scores are [-98+2/5, 99+2].
+    exact_norm = np.hypot(-98 + 2 / 5, 101)
+    at_root = objective.norm_upper(x, np.array([0.8]))
+    assert exact_norm <= at_root <= exact_norm + 1e-10
+    assert objective.norm_upper(x, np.array([-20.0])) >= exact_norm
+
+
+def test_nonlinear_budget_refuses_an_unresolvable_roundoff_margin():
+    from scipy.sparse import csr_matrix
+
+    m = impl()
+    shape = (1, 1, 2)
+    rows = m.QuadraticConstraints(csr_matrix([[0, 1]]), targets=1)
+    _, info = m.solve_with_relations(
+        np.zeros((*shape, 3)),
+        np.ones(shape),
+        constraints=rows,
+        fixed=np.array([0, np.nan]).reshape(shape),
+        robust_delta=2,
+        rtol=1e-12,
+        dtype="float64",
+        outer_iterations=2,
+        field_atol=1e-24,
+    )
+    assert info["residual_norm"] == 0
+    assert info["field_residual_upper"] > 0
+    assert info["field_error_bound"] > info["field_atol"]
+    assert not info["converged"] and info["reason"] == "field_accuracy"
+
+
+@pytest.mark.parametrize("loss", ["huber", "hinge"])
+def test_all_declared_nodes_must_be_exact_even_with_wide_nonlinear_field_budget(loss):
+    from scipy.sparse import csr_matrix
+
+    m = impl()
+    shape = (1, 1, 2)
+    pins = np.array([16777217.0, -3.0]).reshape(shape)
+    term = m.QuadraticConstraints(csr_matrix([[0, 1]]), targets=0)
+    nonlinear = {"constraints": term, "robust_delta": 1} if loss == "huber" else {"separation": term}
+    field, info = m.solve_with_relations(
+        np.zeros((*shape, 3)), np.ones(shape), fixed=pins, field_atol=2, dtype="float32", **nonlinear
+    )
+    assert field.ravel()[0] == 16777216 and info["max_anchor_error"] == 1
+    assert not info["converged"] and info["reason"] == "anchor_precision"
+    assert info["field_error_bound"] is None
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "target",
+        "spacing",
+        "nodal_weight",
+        "row_target",
+        "row_coeff",
+        "reference",
+        "reference_weight",
+        "pair_weight",
+        "huber_delta",
+    ],
+)
+def test_nonlinear_fp32_budget_checks_original_real_valued_inputs(source):
+    from scipy.sparse import csr_matrix
+
+    m = impl()
+    shape = (1, 1, 2)
+    e = 2.0**-26
+    grad, spacing, weight, coefficient, target, delta = 1.0, 1.0, 1.0, 1.0, 1.0, 10.0
+    ref, rw, pair = 0.0, 0.0, 0.0
+    if source == "target":
+        grad += e
+    elif source == "spacing":
+        spacing += e
+    elif source == "nodal_weight":
+        grad, target, weight = 2.0, 0.0, 1.0 + e
+    elif source == "row_target":
+        target += e
+    elif source == "row_coeff":
+        coefficient += e
+    elif source == "reference":
+        grad, target, ref, rw = 0.0, 0.0, 3.0 + e, 1.0
+    elif source == "reference_weight":
+        grad, target, ref, rw = 0.0, 1.0, 2.0, 1.0 + e
+    elif source == "pair_weight":
+        grad, target, pair = 0.0, 3.0, 1.0 + e
+    else:
+        grad, target, delta = 0.0, 4.0, 1.0 + e
+    gradients = np.zeros((*shape, 3))
+    gradients[..., 0] = grad
+    rows = m.QuadraticConstraints(csr_matrix([[0.0, coefficient]]), targets=target)
+    field, info = m.solve_with_relations(
+        gradients,
+        np.full(shape, weight),
+        spacing=(spacing, 1.0, 1.0),
+        fixed=np.array([0.0, np.nan]).reshape(shape),
+        reference=np.full(shape, ref),
+        reference_weight=rw,
+        pairs=[[0, 1]],
+        lam=pair,
+        constraints=rows,
+        robust_delta=delta,
+        field_atol=1e-10,
+        rtol=1e-4,
+        outer_iterations=30,
+        dtype="float32",
+    )
+    # All but the deliberately saturated delta case are inside the quadratic part.
+    exact = (weight * grad * spacing + coefficient * target + rw * ref) / (weight + coefficient**2 + rw + pair)
+    if source == "huber_delta":
+        exact = delta
+    error = abs(float(field.ravel()[1]) - exact)
+    assert error > 1e-10
+    assert not info["converged"] and info["field_error_bound"] >= error
+    assert info["max_anchor_error"] == 0
+
+
+def test_nonlinear_strict_input_rejects_a_hard_value_beyond_binary64_integer_precision():
+    from scipy.sparse import csr_matrix
+
+    m = impl()
+    shape = (1, 1, 2)
+    rows = m.QuadraticConstraints(csr_matrix([[0, 1]]), targets=1)
+    with pytest.raises(ValueError, match="represent|binary64|float64|exact"):
+        m.solve_with_relations(
+            np.zeros((*shape, 3)),
+            np.ones(shape),
+            constraints=rows,
+            robust_delta=1,
+            fixed=np.array([2**53 + 1, 0], dtype=np.int64).reshape(shape),
+            field_atol=2,
+        )

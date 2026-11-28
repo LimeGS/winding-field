@@ -5,18 +5,20 @@ Two-level multiplicative Schwarz: before each sweep of local block solves, the g
 the coarse system ``P^T A P e = P^T r`` is solved in memory and ``P e`` is added to every owned
 core. Only the coarse grid (``factor**3`` times smaller) is ever held in memory.
 
-Every block contributes the rows of ``A`` that belong to its owned core, so the sum over blocks
-is the Galerkin product ``P^T A P`` of the global free-node operator. Constraint rows that leave
-a crop arrive from the caller's provider with their exterior terms moved into targets; their
-coarse coupling across the crop face is then dropped, which only weakens the correction. The
-residual itself is exact: core rows see every neighbour (``halo >= 1``) and the exterior values
-of cut rows are the current field.
+Each block contributes the rows of ``A`` owned by its core. Providers that expose exterior
+coefficients retain the full free-node Galerkin product across crop faces. A provider that
+only supplies local rows omits those exterior matrix couplings. For the residual, the
+provider moves the exterior values into the local targets. Fixed endpoints take their
+prescribed values in both the current field and the reference field.
 """
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
+from fractions import Fraction
+from types import SimpleNamespace
 
 import numpy as np
 import scipy.sparse as sp
@@ -357,12 +359,10 @@ class CoarseSpace:
         return solve, info
 
 
-def block_residual(target, weights, spacing, rows, values, fixed_mask, device) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(b - A x, b - A x_fixed)`` on the crop in float64; fixed rows are zero.
-
-    ``values`` hold the current field with exact fixed values already substituted. Only rows of
-    the owned core are meaningful; crop faces miss neighbours outside the crop.
-    """
+def _crop_residuals(
+    target, weights, spacing, rows, values, fixed_mask, device, with_reference
+) -> tuple[np.ndarray, ...]:
+    """Apply the crop operator once per requested field, sharing its RHS and constraints."""
     # Copies: cached observations may be read-only, which torch cannot wrap.
     w = torch.as_tensor(np.array(weights, dtype=np.float64), device=device)
     g = torch.as_tensor(np.array(target, dtype=np.float64), device=device)
@@ -382,7 +382,168 @@ def block_residual(target, weights, spacing, rows, values, fixed_mask, device) -
 
     r = b - apply(x)
     r[mask] = 0
+    if not with_reference:
+        return (r.cpu().numpy(),)
     anchored = torch.where(mask, x, torch.zeros_like(x))
     r0 = b - apply(anchored)
     r0[mask] = 0
     return r.cpu().numpy(), r0.cpu().numpy()
+
+
+def _current_residual(target, weights, spacing, rows, values, fixed_mask, device) -> np.ndarray:
+    return _crop_residuals(target, weights, spacing, rows, values, fixed_mask, device, False)[0]
+
+
+def block_residual(target, weights, spacing, rows, values, fixed_mask, device) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(b - A x, b - A x_fixed)`` on the crop in float64; fixed rows are zero.
+
+    ``values`` hold the current field with exact fixed values already substituted. Only rows of
+    the owned core are meaningful; crop faces miss neighbours outside the crop. Both residuals
+    use the supplied constraint targets, including any exterior contributions folded into them.
+    """
+    current, anchored = _crop_residuals(target, weights, spacing, rows, values, fixed_mask, device, True)
+    return current, anchored
+
+
+def _exact_residual_squared(target, weight, spacing, values, prescribed, constraints):
+    """Exact weighted free-gradient norm squared of a small original binary-data problem."""
+    shape = values.shape
+    exact = lambda value: Fraction(float(value))
+    x = list(map(exact, values.flat))
+    residual = [Fraction(0) for _ in x]
+    ids = np.arange(values.size).reshape(shape)
+    for axis in range(3):
+        left, right = [slice(None)] * 3, [slice(None)] * 3
+        left[axis], right[axis] = slice(None, -1), slice(1, None)
+        component = target[..., 2 - axis].ravel()
+        pitch = exact(spacing[2 - axis])
+        for i, j in zip(ids[tuple(left)].flat, ids[tuple(right)].flat):
+            w = (exact(weight.flat[i]) + exact(weight.flat[j])) / 2
+            delta = (exact(component[i]) + exact(component[j])) * pitch / 2
+            flux = w * (delta - (x[j] - x[i]))
+            residual[i] -= flux
+            residual[j] += flux
+    if constraints is not None:
+        factors = []
+        groups = {}
+        for nodes, coeff, w, t, group in zip(
+            constraints._nodes, constraints._coeff, constraints._weights, constraints._targets, constraints._groups
+        ):
+            if not w:
+                continue
+            terms = [(int(i), exact(c)) for i, c in zip(nodes, coeff) if c]
+            misfit = exact(t) - sum((c * x[i] for i, c in terms), Fraction(0))
+            w = exact(w)
+            factors.append((terms, w, misfit, group))
+            if group >= 0:
+                mass, moment = groups.get(group, (0, 0))
+                groups[group] = mass + w, moment + w * misfit
+        centers = {group: moment / mass for group, (mass, moment) in groups.items()}
+        for terms, w, misfit, group in factors:
+            flux = w * (misfit - centers.get(group, 0))
+            for i, c in terms:
+                residual[i] += c * flux
+    return sum((r * r for r, anchor in zip(residual, prescribed.flat) if np.isnan(anchor)), Fraction(0))
+
+
+def _sqrt_fraction(value):
+    """Convert after binary rescaling, so squaring cannot spoil the reported norm."""
+    if not value:
+        return 0.0
+    power = (value.numerator.bit_length() - value.denominator.bit_length()) // 2
+    scale = Fraction(2) ** power
+    try:
+        return math.ldexp(math.sqrt(float(value / (scale * scale))), power)
+    except OverflowError:
+        return None
+
+
+def _stencil_flux_intervals(constraints, saved_nodes, reference_nodes):
+    """Enclose the full original stencil reaction on its unique grid nodes.
+
+    Columns are original coefficient slots. Repeated nodes are reduced only
+    after projecting the weighted group mean, with outward sparse summation.
+    """
+    from field_accuracy import _row_residual, _sparse_interval
+
+    source, column = np.nonzero((constraints._coeff != 0) & (constraints._weights[:, None] > 0))
+    nodes, inverse = np.unique(constraints._nodes[source, column], return_inverse=True)
+    count = len(source)
+    if not count:
+        return nodes, None, None
+    weights = constraints._weights
+    groups = constraints._groups.copy()
+    active = (groups >= 0) & (weights > 0)
+    unique, groups[active] = np.unique(groups[active], return_inverse=True)
+    groups[~active] = -1
+    rows = SimpleNamespace(
+        matrix=sp.csr_matrix(
+            (constraints._coeff[source, column], (source, np.arange(count))), shape=(len(weights), count)
+        ),
+        weights=weights,
+        targets=constraints._targets,
+        groups=groups,
+        members=sp.csr_matrix(
+            (weights[active], (groups[active], np.flatnonzero(active))), shape=(len(unique), len(weights))
+        ),
+    )
+    gather = sp.csr_matrix((np.ones(count), (inverse, np.arange(count))), shape=(len(nodes), count))
+
+    def reaction(reader):
+        vector = reader(nodes)[inverse]
+        return _sparse_interval(gather, _row_residual(rows, vector))
+
+    return nodes, reaction(saved_nodes), reaction(reference_nodes)
+
+
+def local_stencil_energy_rows(constraints, selected, lo, hi, read_nodes):
+    """Snapshot original touching rows, their entire groups and exterior field.
+
+    Keep each original coefficient slot: folding exterior terms into a single
+    float64 target, or merging duplicate columns, can erase a real energy change.
+    """
+    sub = SimpleNamespace(
+        **{k: getattr(constraints, k)[selected] for k in ("_nodes", "_coeff", "_weights", "_targets", "_groups")}
+    )
+    nodes = np.unique(sub._nodes[(sub._coeff != 0) & (sub._weights[:, None] > 0)])
+    coords = np.asarray(np.unravel_index(nodes, constraints.shape)).T
+    inside = ((coords >= lo) & (coords < hi)).all(axis=1)
+    local = tuple((coords[inside] - lo).T)
+    exterior = read_nodes(nodes[~inside]) if not inside.all() else None
+
+    def reader(field):
+        def read(requested):
+            if not np.array_equal(requested, nodes):
+                raise ValueError("inconsistent energy stencil inventory")
+            values = np.empty(len(nodes), dtype=np.float64)
+            values[inside] = field[local]
+            if exterior is not None:
+                values[~inside] = exterior
+            return values
+
+        return read
+
+    def endpoints(start, end):
+        ids, first, last = _stencil_flux_intervals(sub, reader(start), reader(end))
+        return tuple(_interval_box(ids, reaction, lo, hi, constraints.shape) for reaction in (first, last))
+
+    return endpoints
+
+
+def _interval_box(nodes, ends, lo, hi, shape):
+    if ends is None:
+        return None
+    # Global flat indices are ordered within each Z/Y/X box. Search by X runs
+    # to avoid scanning every distant stencil node for every block.
+    dims = tuple(hi - lo)
+    out = (np.zeros(dims), np.zeros(dims))
+    z, y = np.meshgrid(np.arange(lo[0], hi[0]), np.arange(lo[1], hi[1]), indexing="ij")
+    starts = ((z * shape[1] + y) * shape[2] + lo[2]).ravel()
+    a = np.searchsorted(nodes, starts)
+    b = np.searchsorted(nodes, starts + dims[2])
+    for row in np.flatnonzero(b > a):
+        section = slice(a[row], b[row])
+        local = row * dims[2] + nodes[section] - starts[row]
+        for result, values in zip(out, ends):
+            result.flat[local] = values[section]
+    return out

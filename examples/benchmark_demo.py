@@ -39,7 +39,6 @@ def build_case(folder):
         synthetic=True,
         producer="analytic parallel layers",
     )
-    metrics.write_json(folder / "field.npy.json", metadata)
 
     afv = folder / "fibres.afv"
     split_records = []
@@ -70,7 +69,18 @@ def build_case(folder):
     selected_path = folder / "selected-pairs.json.gz"
     with gzip.open(selected_path, "xt") as stream:
         json.dump(selection, stream, allow_nan=False)
-    metrics.write_json(folder / "audit.json", dict(afv_sha256=metrics.sha256(afv), synthetic=True))
+    metrics.write_json(
+        folder / "audit.json",
+        dict(
+            afv_sha256=metrics.sha256(afv),
+            synthetic=True,
+            production=False,
+            split_assignment_sha256=split["manifest_sha256"],
+            fibre_ids=[],
+        ),
+    )
+    metadata["fibre_fit"] = dict(audit="audit.json", sha256=metrics.sha256(folder / "audit.json"), ids_key="fibre_ids")
+    metrics.write_json(folder / "field.npy.json", metadata)
     metrics.write_json(
         folder / "plan.json",
         dict(

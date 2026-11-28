@@ -1,0 +1,285 @@
+# Numerical contracts in Lean
+
+The Lean 4.19 project checks the fibre selector, two-level Schwarz calculations and exact optimality certificates. Each proof operates on exact arithmetic.
+
+| Contract | What the kernel checks | Model |
+|---|---|---|
+| Fibre pair selection | Binary search and rank lookup reproduce the dense row-major enumeration for the same ranks and a predicate monotone within each row. | [Proof and source correspondence](FIBRE_SELECTOR.md) |
+| Galerkin operator | Assembly over owned fine nodes reproduces each entry of the raw global matrix for weighted grid edges and interpolated fibre-pair rows. The matrix is symmetric. | [Galerkin](WindingPilot/Galerkin.lean) |
+| Anchored residual and coarse right-hand side | Each owned free node has the global residual. Summing over the owners gives the projected right-hand side and the squared norm, including the fixed reference used across sweeps. | [Residual](WindingPilot/Residual.lean) |
+| Grouped consensus | Restricting a complete group preserves its centered residuals, local normal equations and energy when the exterior contributions are moved into the targets. | [Consensus](WindingPilot/Consensus.lean) |
+| Local and coarse energy steps | The guarded step applied to one committed direction has nonincreasing energy. The proof gives the interaction term for two directions taken from the same field. | [Energy](WindingPilot/Energy.lean) |
+| Exact optimality | A feasible rational field whose weighted normal equations vanish on the free nodes minimizes the affine least-squares objective over every feasible rational field. A positive-weight observation that distinguishes two candidates gives strict inequality. The result also covers complete consensus groups. | [Optimality](WindingPilot/Optimality.lean) |
+| Objective error budget | A feasible candidate, an equilibrated row witness and a rational budget yield a checkable upper bound on the candidate’s excess energy over every feasible rational field. | [Dual bound](WindingPilot/DualBound.lean) |
+
+## Schwarz operator
+
+Let `C[r,i]` be the signed coefficient on fine node `i` for row `r`, and `w[r]` its weight. For a grid edge the coefficients are +1 and −1, and the weight is the mean of the two node weights. A fibre pair contributes the difference of its two interpolation stencils. Let `P` be the prolongator from coarse to fine nodes. Define `Q[i,a]` as `P[i,a]` for a free node and zero for a prescribed node. The values prescribed by the anchors belong to the right-hand side. Their mask determines which rows of `P` contribute to the matrix.
+
+* `globalEntry` constructs the fine entries from all rows and evaluates the dense product `Qᵀ (Cᵀ diag(w) C) Q`.
+* `assembledEntry` takes one block at a time. The left projected stencil uses only its owned nodes. The right projected stencil is the sum over its crop and the rest of the fine grid. An exterior **free** node retains its coefficient. An exterior **fixed** node contributes zero.
+* `assembled_eq_global` proves these two independently defined calculations agree when concatenating the blocks’ owned lists gives a permutation of the fine nodes. The executable uses `0, …, n−1`, checks exactly one owner per node, and checks that every crop contains its owned nodes. Crops may overlap.
+* `assembled_symmetric` proves symmetry before the solver filters weakly supported coarse nodes or explicitly symmetrizes the matrix.
+* `global_scaled` proves the common-denominator scaling law. Multiplying all weights by `s_w`, all row coefficients by `s_c` and all prolongation coefficients by `s_p` multiplies each entry by `s_w (s_c s_p)²`. This lets the bridge compare exact integer numerators for small rational problems.
+
+The formal domain is unbounded integers with the common-denominator interpretation above. The correspondence with Python is tested on raw `COARSE_OPERATOR.npz` checkpoints from [solve_blocks](../src/block_solver.py). The fixtures specify the fine edges, fibre coefficients, anchor mask, crops and interpolation independently of the core. They exercise a fixed exterior endpoint, a free exterior endpoint, two ownership partitions, a short final coarse interval, and an interior fine node that interpolates all eight coarse corners. The chosen binary fractions permit exact comparisons with the FP64 output. The matrix theorem concerns independent rows. Group-mean elimination has its own model below.
+
+## Anchored residual and sweep denominator
+
+For a physical field `x`, the fine residual on free nodes is `r(x) = Cᵀ diag(w) (t − Cx)`. Prescribed nodes have zero residual. An independent row restricts to the crop with target `t − C_out x_out`. For an owned node, every row omitted because it has no stencil coefficient in the crop has zero coefficient at that node. When each owned node lies in its crop and the owned lists partition the fine nodes, summing `Qᵀr(x)` and summing the squared residual over owners recover the respective global quantities. Updating the field by one masked prolongator column subtracts the corresponding Galerkin column from the coarse right-hand side. [Residual theorems](WindingPilot/Residual.lean)
+
+The sweep model reads the prescribed value at every fixed node, including exterior anchors. It reads the stored value at a committed free node and adds the pending coarse correction at a free node awaiting its write. Materializing that correction and clearing the pending flag preserves the physical field. The relative residual uses `‖r(x)‖ / ‖r(x_ref)‖`, where `x_ref` is zero on free nodes and equals the prescribed values on fixed nodes. Lean proves both squared sums and the reference sum's independence from block partition, visit state and iterate. The runner takes square roots, saves the reference norm for later sweeps and resumes, and records `relative_residual = None` (JSON `null`) when the reference norm is zero. [Sweep implementation](../src/block_solver.py)
+
+For independent rows mixed with complete consensus groups, each group's normal equation enters the residual with the opposite sign. The model first combines all contributions at each free node using a common positive denominator `K`, then squares the result. This includes cross terms between groups and independent observations. The squared norm has denominator `K²` for the current field and the reference. The partition and sweep-state results apply to this mixture as well. [Mixed Schwarz residual](WindingPilot/Schwarz.lean)
+
+## Grouped consensus
+
+For one group, let `d_s = C_s x − t_s`, `W = Σ w_s` and, when `W > 0`, `μ = Σ w_s d_s / W`. The group normal equation uses `Cᵀ diag(w) (d − μ)`. This is the sign convention for matvec minus rhs. The local model computes matvec and rhs separately after shifting each target by its exterior stencil contribution. If the crop touches a group, its complete list of samples and their weights must participate in the mean. A sample with zero interior coefficients can still affect every interior equation through its target and weight. A group whose coefficients all vanish at a given column contributes zero there. A kernel-checked example gives −3 at an interior column with the complete group and 0 after dropping its exterior sample. [Consensus proof](WindingPilot/Consensus.lean) · [Restriction in the core](../src/constraint_templates.py)
+
+For positive mass the proof represents each centered residual and normal equation by its numerator over `W`. It proves that the physical energy `Σ w_s (d_s − μ)²` is the sum of `w_s w_t (d_s − d_t)²` over **ordered** pairs divided by `2W`. The stored exact centered-energy numerator therefore has denominator `W²`. The model gives an empty or all-zero-weight group denominator one, mean zero, its original unweighted deviations, and zero normal equation and energy. The result applies separately to each complete group with fixed nonnegative weights. Recomputing robust weights changes the objective. [Centered energy and zero-mass theorems](WindingPilot/Consensus.lean)
+
+## Conditional energy decrease
+
+For a weighted least-squares objective `E(x) = Σ w_s (t_s − C_s x)²` and a proposed direction `d`, set `g = dᵀr(x)` and `c = dᵀAd`. The exact change is `E(x + a d) − E(x) = a² c − 2 a g`. The local direction keeps only owned free components of the crop update. With positive curvature the local guard accepts the full step if `2g ≥ c`, including equality. Otherwise it uses `max(0, g/c)`. The coarse direction is the masked prolongation of the proposed coarse correction, with step `clamp(g/c, 0, 1)`. Both rules return zero for nonpositive curvature. The kernel checks nonincrease for the direction and field used to compute these quantities. For a rational step `a = n/d`, the reported post-step energy numerator has denominator `d²`. [Energy theorems](WindingPilot/Energy.lean)
+
+Two simultaneous updates computed from a shared field have an additional term `2 uᵀAv`. The batch theorem gives nonincrease if each individual update is nonincreasing and the coupling is nonpositive. The coupling vanishes if each observation row sees at most one of the two updates. Disjoint ownership alone leaves open the possibility of a pair crossing cores. In the verified two-node example, either accepted full step lowers energy from 4 to 1, while applying both raises it to 16. With `local_step=True`, the production runner checks the decoded core at every halo width, even when the solver returned its starting values. The default `"auto"` activates on a coarse residual increase when `halo > 1`. The preliminary line search for a wide halo uses the floating-point crop residuals. A separate outward-rounded CPU check uses the decoded endpoints and the original grid and stencil rows, including exterior slots and complete consensus groups. It tries the ordinary codec, then an exact encoding of the proposal. If neither passes, it preserves the feasible baseline exactly. A callback supplies its own conditional rows. The baseline includes prescribed anchors and any pending coarse correction. The coarse step is evaluated separately, and changes between partially materialized checkpoints can include both steps. Convergence of arbitrary sweeps and energy behavior with a disabled guard are outside that result. [Batch identity and example](WindingPilot/Energy.lean)
+
+For a mixture of independent observations and several consensus groups, the model centers each group’s stencil coefficients **and** targets and then puts all rows in the same units. Let `K` be the product of the positive group denominators. Independent rows scale by `K`. Group `g` scales its centered numerators by `K / D_g`. Every contribution then has common energy denominator `K²`. The local and coarse nonincrease corollaries cover this mixed objective, and multiplying gain and curvature by the same positive integer preserves the rational step. The common product is a device for the proof. Production can compute each group mean directly. [Mixed energy and step invariance](WindingPilot/GroupedEnergy.lean)
+
+## Numerical correspondence
+
+An anchored two-node bridge saves and reloads two binary64 solver results. Lean decodes their persisted words and checks exact optimality in the first problem and an absolute energy gap of at most 10⁻²⁸ in the problem with minimizer 5/3. A one-turn displacement of the free node fails the second certificate. [Saved-field test](bridge/test_saved_optimality_bridge.py)
+
+The kernel uses exact integers with denominators cleared. The Python bridge compares finite cases for NumPy fibre selection, raw FP64 Galerkin assembly, residuals, group restriction and the runner’s committed local and coarse energy steps. The restart test kills a solver subprocess under block and sweep checkpoints and compares the resumed and uninterrupted fields, chunk hashes and residual histories for FP32 and FP64 local solves. [Residual and consensus tests](bridge/test_residual_consensus_bridge.py) · [Energy-step tests](bridge/test_committed_energy_bridge.py) · [Restart test](../tests/test_schwarz_restart_contract.py)
+
+The end-to-end precision benchmark compares the production runner against an independent dense FP64 reference on a small anchored 3D problem with crossing pairs. It measures free residual and field error with explicit tolerances, and it can run on CPU or CUDA. Device rounding, checkpoint storage precision and convergence rates require measurements on the implementation. [Bridge tests](bridge/) · [Precision benchmark](../benchmarks/winding/schwarz_precision.py)
+
+## Run from the repository root
+
+Install the core test dependencies for this checkout (Python 3.11 or 3.12) and make `lake` available through Elan. The toolchain version is pinned in [lean-toolchain](lean-toolchain). The proof project uses Lean's standard library.
+
+```sh
+python -m pip install -e '.[test]'
+(cd lean-verification && lake --wfail build)
+python lean-verification/scripts/check_axioms.py
+python -m pytest -q lean-verification/bridge tests/test_fibre_selection.py tests/test_schwarz_restart_contract.py
+```
+
+The audit checks the transitive dependencies of every declared theorem against the list of permitted Lean foundations. For the raw Galerkin matrix, each JSONL input line to `lean-verification/.lake/build/bin/galerkin_bridge` supplies `blocks` and `crops` (lists of fine-node ids), `free` (a Boolean mask), `weights`, `rows` (one coefficient vector per weight), and `prolongation` (one vector per fine node). Its output contains the integer matrices `global` and `assembled`.
+
+For example, fine node 1 is fixed in the following two-node grid. Both calculations give `[[3]]`.
+
+```json
+{"blocks":[[0],[1]],"crops":[[0],[1]],"free":[true,false],"weights":[3],"rows":[[1,-1]],"prolongation":[[1],[1]]}
+```
+
+The same executable accepts a `contract` field for the other Schwarz calculations. The mixed modes accept a `groups` label per row. Use `-1` for an independent observation and any nonnegative integer, including zero, for a consensus group. Mixed inputs require nonnegative weights. Each mode also reads per-row `targets` and per-node `prescribed`, `stored`, `correction` and `pending`.
+
+| Contract | Additional input | Output |
+|---|---|---|
+| `residual` | Independent rows | Physical field, global and owned residuals, projected rhs, current and reference squared norms |
+| `mixed-residual` | `groups` | Physical field, global and owned residual numerators, `den`, current and reference squared-norm numerators over `den²` |
+| `consensus` | One complete group with nonnegative weights | Numerators of global and owned normal equations and their common denominator |
+| `energy-local` | `activeBlock`, fine-node `direction` and optional `groups` | Committed direction, gain, curvature, rational step, initial energy and post-step numerator |
+| `energy-coarse` | `coarseCorrection` and optional `groups` | Prolonged direction and the same energy quantities |
+
+Both energy modes accept the same group labels as `mixed-residual` (`-1` for an independent row, nonnegative labels for consensus groups). When `groups` is present, the result includes `energyScale`, the square of the product of the group denominators. Divide `before`, `gain` and `curvature` by this scale to recover their physical values. The `step` pair is the step numerator and denominator. The physical post-step energy equals `afterNumerator / (energyScale × step[1]²)`. Omit `groups` for independent rows with implicit scale 1.
+
+## Certify a saved field against independent observations
+
+For a small regression volume, give the verifier a problem written from the input measurements
+and an FP32 or FP64 NPY produced by any solver. From the repository root run:
+
+```sh
+(cd lean-verification && lake --wfail build)
+python lean-verification/scripts/certify_field.py problem.json field.npy --proof result.lean
+```
+
+For a two-node field with a zero edge increment and an absolute observation of 2 on node 1,
+the following problem has exact solution `[2,2]`. Indices are flat C-order ZYX. Each row
+describes the signed sum of its nodal terms, its target and its nonnegative weight.
+
+```json
+{"shape_zyx":[1,1,2],"anchors":[],"observations":[
+  {"terms":[[0,-1],[1,1]],"target":0,"weight":1},
+  {"terms":[[1,1]],"target":2,"weight":1}
+]}
+```
+
+Use integers or rational strings (e.g. `"3/8"`) for measured quantities, and
+`[node,value]` entries for hard anchors. Optional `sources` entries bind supporting files by
+`path` relative to the spec and `sha256`. The tool checks candidate dimensions, covers every
+node exactly once and converts the finite floats to their exact dyadic values. By default it
+checks global optimality. For a bound on absolute excess weighted energy, supply
+`--budget 1/1000000 --witness flux.json`, where the witness is a list of exact values in
+observation units, one per row, in the same order. It must balance on free nodes.
+The zero witness is always balanced and gives a loose upper bound equal to the candidate energy.
+The kernel checks the generated integer problem. Clearing denominators scales the budget by
+the same factor as the objective. The receipt binds the field, problem and generated proof by
+SHA-256; rejection returns a nonzero exit code. The JSON/NPY translation is part of the
+trusted bridge. This tool checks supplied affine observations. It cannot infer input
+completeness, CT calibration or anatomical sheet identity from their hashes.
+
+### Pin the request and check the maximum field error
+
+Use `--request request.json` to pin the SHA-256 of the independently supplied
+problem. A request with property `exact_minimum` needs version 1 and
+`spec_sha256`. For a nodewise budget, use:
+
+```json
+{"version":1,"spec_sha256":"<digest>","property":"max_error_turns","tolerance":"1/100","raw_units_per_turn":"3/2"}
+```
+
+Supply `--optimum optimum.json` with one exact rational value per node in flat
+ZYX order, or let the checker propose one by rational elimination for up to 256
+nodes. The limit bounds the cost of witness generation. Lean checks the witness as a global minimizer and checks every
+decoded candidate value against it in the requested units. For objectives
+with multiple minimizers this certifies distance to the supplied minimizer.
+The trusted request must come from the consumer or an independently frozen
+test. Use `--request-sha256` when the expected request digest is available
+separately.
+
+The field argument accepts an NPY or a BlockStore directory for this mode.
+The latter requires the core Python dependencies. The checker holds the
+writer lease during decoding, requires every owned chunk, and records the
+checkpoint manifest digest. Its field digest identifies the canonical NPY
+encoding of the decoded snapshot. This path decodes one chunk at a time into a temporary, memory-mapped
+NPY and uses the core codec as a trusted reader. Proof generation and the
+Lean checker still construct a whole-volume model.
+
+Quadratic observations can include a nonnegative integer `group`. The
+checker expands each complete group's weighted variance into rational pair
+differences. The expanded problem is checked in Lean. The JSON translation
+and group expansion are trusted, and the expansion targets small cases.
+The legacy dual witness format still requires independent rows.
+
+### Independent grid inputs and publication
+
+A versioned quadratic or robust problem may supply `grid` with exact
+`spacing_xyz`, optional `origin_xyz`, and `target` and `weights` operands.
+Each operand supplies a relative NPY `path` and its `sha256`. The checker
+rebuilds the adjacent-node rows from the original nodal values, before solver
+casts. An optional `fibres` list declares `to_xyz` and optional `from_xyz`
+endpoints with `target` and `weight`. The checker builds exact trilinear
+coefficients, including node and boundary cases. Additional explicit
+`observations` are allowed. This schema takes the selected fibres and
+nodal maps as premises. It does not derive them from raw CT or AFV.
+
+Pass `--request-sha256` from a trusted request and `--publish result.zip` to
+create a bundle containing the field bytes (canonical decoded NPY for a
+checkpoint), original specification and request, Lean source and receipt.
+The verifier publishes the complete ZIP only when the kernel accepts.
+Evidence files referenced by the specification remain external and hash-bound.
+
+### Robust objective and arrival certificates
+
+A `robust_energy_gap` request supplies a nonnegative `energy_budget` for
+the unhalved objective. Add `loss` to each observation with value `square`,
+`huber` (positive exact `delta`), or `lower_hinge`. Use `group` for shared
+free centers on square or Huber rows. Pass `--optimum` with an exact
+`reference` list and the `reference_centers` and `candidate_centers` objects
+keyed by group ID. The proof checks joint stationarity of the reference and
+bounds the candidate's profiled excess loss by checking its joint loss.
+
+An `arrival_max_error` request supplies `tolerance` in arrival units.
+Its problem declares `shape_zyx`, flat zero `seeds` in the common chart,
+`rays` of the form `{"node": 1, "cost": "1/2", "slots": [[0, 1]]}`,
+and optional flat common-chart `offsets`. Supply every independently
+admissible ray after elimination of the self coefficient. The checker
+finds candidate ranks and exact values and proves that each finite node has
+an attained minimizing ray tree and that every other node lacks a finite
+tree. The result bounds error in the persisted chart-local field after
+accounting for offsets. Cyclic minimizers without a finite ranked witness
+can leave the check inconclusive. Ray construction from raw directors,
+masks and CT is outside this certificate.
+
+The coherence runner optionally accepts `--certificate-plan plans.json
+--certificate-output seals`. The plan maps paths within its output directory
+to objects containing `spec`, `request`, `request_sha256` and optional
+`optimum`. Input paths are relative to the plan. Bundles go to a new
+directory outside the numerical outputs. The runner exits unsuccessfully if
+any requested check fails and records outcomes in `CERTIFICATION.json`.
+Coverage is limited to the explicitly requested paths.
+
+A `legacy_max_error_turns` request uses the same units and tolerance schema
+as `max_error_turns` and requires a nodal `grid` specification. The independent
+rows use the legacy sign convention. Lean checks the lower median of both
+the delivered field and the reference in addition to their nodewise distance.
+
+A `residual_max_error_turns` request also takes a joint `--optimum` object
+with `radius` (one rational enclosure radius per node) and optional
+`reference`. Lean computes the exact free residual and normal matrix. It
+checks the weighted diagonal-dominance margin on every free row, using the
+radii as row scaling. The maximum-ratio argument proves the field error is
+within the radii for every feasible stationary solution. The exact reference
+supplies existence and can be generated by the small-volume solver. A
+missing margin gives an inconclusive check. This is a sufficient condition
+and the current executable checker still evaluates the finite matrix in
+Lean, with the same small-volume memory model.
+
+For declarations using exact native AFV knots, add a `grid.afv` entry with
+`path`, `sha256`, rational `scale_xyz` and `offset_xyz`, and
+`excluded_ids`. Each entry of `grid.fibres` then uses `fibre_id`,
+`to_index` and optional `from_index` instead of explicit coordinates. The
+verifier reads the hash-bound AFV through the core's AFV decoder. It
+requires every fibre ID to have declared observations or an explicit
+exclusion, and reconstructs the trilinear rows from the raw knots. The
+request still supplies authoritative selection and exclusion decisions.
+This path does not establish the production arclength selection rule.
+
+A prealigned dense NPY CT may also supply hard anchors. Declare `grid.ct`
+with a hash-bound `volume`, exact `black` intensity, explicit
+`exterior_faces` such as `["x_min"]`, and the prescribed `anchor` value.
+The checker derives hard rows exactly where the declared face is black.
+Supply CT `origin_xyz` and `spacing_xyz` to independently sample a native
+rectilinear NPY at the field coordinates using nearest neighbours. Raw CT
+registration, prediction generation and remote or sharded volumes remain
+outside this input format.
+
+The field argument can point at the CLI's published merge directory
+(`FIELD.json` and `field/CHECKPOINT.json`). Supply `geometry` in the
+independent specification with `frame`, `origin_xyz`, `spacing_xyz`, and
+`voxel_um`. The verifier binds the published frame, shape, checkpoint
+digest and any requested turns calibration. A reported missing tile
+prevents global certification. Invoke this check after the CLI finishes
+the merge.
+
+### Owner proofs and configured publication
+
+For independently declared affine rows, use `--block-nodes N` with an
+`exact_minimum` request. The checker covers consecutive flat ZYX owners and
+indexes rows on disk. Each proof folds exterior values from the same frozen
+field into the local target. A `rows_file` object with `path` and `sha256`
+streams NDJSON observation rows and enables owner mode (64 nodes by default).
+Published ZIPs include the proof for every owner and the owner inventory.
+The Lean composition theorem applies when the restrictions preserve the
+global normal entry at every owned node. The index and restriction generator
+are trusted, as is the existing field decoder. This mode handles independent
+quadratic rows and exact stationarity. A block containing very many incident
+rows may still produce a large local proof.
+
+Datasets can pin a certificate plan by declaring its path and SHA-256 in
+`artifacts.certificate_plan`. The coherence runner then verifies its
+published fields without additional flags. The analogous standalone keys
+are `legacy_certificate_plan`, `whole_certificate_plan`,
+`sealed_certificate_plan` and `pilot_certificate_plan`. A configured plan
+must include every required result for that runner and a failure blocks its
+success return. Outputs from a dataset without a plan remain numerical
+candidates. Raw solver APIs and the external CLI continue to require an
+independent request when obtaining a certificate.
+
+## Installed verifier
+
+The wheel and source distribution include the Lean project and Python
+checker. Install the numerical core with pip and make Elan's `lake`
+available on PATH. The pinned toolchain is in `lean-toolchain`; Elan may
+need to download it on first use.
+
+```sh
+python -m field_certification problem.json field.npy --request request.json
+```
+
+An installed verifier compiles its Lean sources in a writable temporary
+workspace. A runner using a configured certificate plan shares that build
+across all fields in the plan. The checkout workflow above can reuse a
+local Lake build.

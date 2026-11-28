@@ -7,6 +7,7 @@ Constancy is necessary, not sufficient: a collapsed field also looks constant.
 """
 
 import hashlib
+import itertools
 import json
 from pathlib import Path
 
@@ -22,7 +23,7 @@ def sha256(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def sample_field(field, xyz, origin, spacing, margin=0):
+def sample_field(field, xyz, origin, spacing, margin=0, *, support=None):
     xyz = np.asarray(xyz, dtype=float)
     spacing = np.asarray(spacing, dtype=float)
     origin = np.asarray(origin, dtype=float)
@@ -43,10 +44,27 @@ def sample_field(field, xyz, origin, spacing, margin=0):
         & (grid >= margin).all(-1)
         & (grid <= np.asarray(field.shape[::-1]) - 1 - margin).all(-1)
     )
+    if support is not None:
+        if support.shape != field.shape or support.dtype != np.bool_:
+            raise ValueError("support must be a matching boolean array")
+        # A field sample requires the full in-domain interpolation stencil.
+        base = np.floor(grid[valid]).astype(np.intp)
+        last = np.array(field.shape[::-1]) - 1
+        usable = np.ones(len(base), bool)
+        for corner in itertools.product((0, 1), repeat=3):
+            ix = np.minimum(base + corner, last)
+            usable &= support[ix[:, 2], ix[:, 1], ix[:, 0]]
+        valid[valid] = usable
     values = np.full(xyz.shape[:-1], np.nan)
     if valid.any():
         values[valid] = map_coordinates(
-            field, grid[valid, ::-1].T, order=1, prefilter=False, mode="constant", cval=np.nan
+            field,
+            grid[valid, ::-1].T,
+            output=np.float64 if field.dtype.kind in "iu" else None,
+            order=1,
+            prefilter=False,
+            mode="constant",
+            cval=np.nan,
         )
     return values
 
@@ -66,11 +84,11 @@ def error_summary(residual):
     return result
 
 
-def evaluate_patch(field, xyz, origin, spacing, step, margin=8, max_edge=100, min_component=2):
+def evaluate_patch(field, xyz, origin, spacing, step, margin=8, max_edge=100, min_component=2, *, support=None):
     if not np.isfinite(step) or step <= 0:
         raise ValueError("calibration step must be positive and finite")
     valid = np.isfinite(xyz).all(-1) & (xyz >= 0).all(-1)
-    values = sample_field(field, xyz, origin, spacing, margin)
+    values = sample_field(field, xyz, origin, spacing, margin, support=support)
     values[~valid] = np.nan  # TIFXYZ uses negative sentinels; generic world coordinates may be negative.
     covered = np.isfinite(values)
     residual = np.full(values.shape, np.nan)

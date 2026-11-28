@@ -7,6 +7,15 @@ import pytest
 GEOMETRY = dict(transform=dict(scale_xyz=[0.25] * 3, offset_xyz=[0, 0, 0]), voxel_mm=0.0096)
 
 
+@pytest.mark.parametrize("mode", ["nodal", "robust_consensus"])
+def test_whole_reference_applies_turn_budget(paris_inputs, run_global, mode):
+    paris_inputs.raw_config["solver"] = {"field_atol_turns": 0.1}
+    root = run_global("certified-" + mode, "--constraint-mode", mode)
+    info = json.loads((root / "solver.json").read_text())
+    assert info["field_atol"] == pytest.approx(0.2)
+    assert info["field_error_bound_turns"] <= 0.1 and info["converged"]
+
+
 @pytest.fixture
 def run_global(paris_inputs, monkeypatch):
     import whole_reference
@@ -307,3 +316,23 @@ def test_nodal_mode_rejects_an_inapplicable_uniform_sampling_request(paris_input
     paris_inputs.raw_config["constraints"] = dict(pitch_mm=0.4)
     with pytest.raises(ValueError, match="unsupported"):
         run_global("unsupported", "--constraint-mode", "nodal")
+
+
+@pytest.mark.parametrize("mode", ["nodal", "trilinear_pairs", "fibre_consensus"])
+def test_whole_reference_identifies_the_fibres_fitted_for_each_mode(paris_inputs, run_global, mode):
+    from evaluation_split import build_fibre_split, read_fibre_fit
+    from patch_check import sha256
+
+    split = build_fibre_split(
+        [dict(fibre_id=i, length_mm=1, source_lineage=[["A", str(i)]]) for i in (1, 2)], [], reserved_fraction=0.5
+    )
+    split["afv_sha256"] = sha256(paris_inputs.afv)
+    manifest = paris_inputs.root / "split.json"
+    manifest.write_text(json.dumps(split))
+    run = run_global("checked-fit", "--split-manifest", manifest, "--constraint-mode", mode)
+    sidecar = run / "coarse.npy.json"
+    meta = json.loads(sidecar.read_text())
+    _, fit, contributors = read_fibre_fit(meta, sidecar)
+    assert fit["split_assignment_sha256"] == split["manifest_sha256"]
+    assert fit["afv_sha256"] == sha256(paris_inputs.afv)
+    assert contributors == {r["fibre_id"] for r in split["fibres"] if r["split"] == "train"}

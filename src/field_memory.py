@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Sequence
+from numbers import Integral
 from pathlib import Path
 from typing import Any
 
@@ -84,12 +85,28 @@ def _shape(shape: Sequence[int]) -> tuple[int, int, int]:
     return out  # type: ignore[return-value]
 
 
-def field_bytes(shape: Sequence[int], chunk: int) -> int:
-    """Decoded field held by ``BlockStore``: float32 deltas, packed support, per-chunk overhead."""
+def field_bytes(shape: Sequence[int], chunk: int, *, wide_anchor_chunks: int | None = 0) -> int:
+    """Decoded cache estimate with packed support and per-chunk overhead.
+
+    A single ordinary gauge can use a float32 delta at zero offset. For arbitrary
+    fixed values, pass an upper bound on the number of chunks that may need lossless
+    float64 storage. Use None when dense anchors may occur anywhere or when the
+    decoded local energy guard can require lossless storage on any core.
+    """
     shape = _shape(shape)
     nodes = math.prod(shape)
     chunks = math.prod(-(-n // int(chunk)) for n in shape)
-    return 4 * nodes + -(-nodes // 8) + chunks * _CHUNK_OVERHEAD
+    if wide_anchor_chunks is None:
+        wide_nodes = nodes
+    else:
+        if (
+            isinstance(wide_anchor_chunks, bool)
+            or not isinstance(wide_anchor_chunks, Integral)
+            or wide_anchor_chunks < 0
+        ):
+            raise ValueError("wide_anchor_chunks must be a nonnegative integer or None")
+        wide_nodes = min(nodes, int(wide_anchor_chunks) * math.prod(min(n, int(chunk)) for n in shape))
+    return 4 * (nodes + wide_nodes) + -(-nodes // 8) + chunks * _CHUNK_OVERHEAD
 
 
 def observation_bytes(shape: Sequence[int], chunk: int, halo: int, bytes_per_node: int = 17) -> int:
@@ -115,6 +132,7 @@ def plan_memory(
     reserve_fraction: float = 0.15,
     reserve_min_bytes: int = 4 << 30,
     observation_bytes_per_node: int = 17,
+    wide_anchor_chunks: int | None = 0,
 ) -> dict[str, Any]:
     """Pick the memory tier (``tier="auto"``) or apply a forced one, with its budgets.
 
@@ -122,7 +140,9 @@ def plan_memory(
     ``reserve_bytes``, ``usable_bytes``, ``field_bytes``, ``observation_bytes``,
     ``field_cache_bytes``, ``observation_cache_bytes``, ``checkpoint`` (``block`` or
     ``sweep``), ``observations_cached_fraction`` and ``warning`` (``None`` when nothing
-    is wrong). A forced tier is applied even if it does not fit; the warning says so.
+    is wrong). ``wide_anchor_chunks`` bounds chunks needing float64 deltas for
+    exact anchors or the decoded local energy guard. Use None whenever the guard
+    can activate on any core. The default budgets ordinary float32 chunks. A forced tier emits a warning if it exceeds the estimate.
     """
     if tier not in ("auto", *TIERS):
         raise ValueError("memory tier must be auto, disk, field or all")
@@ -131,7 +151,7 @@ def plan_memory(
     source = "given"
     if available is None:
         available, source = available_memory()
-    field = field_bytes(shape, chunk)
+    field = field_bytes(shape, chunk, wide_anchor_chunks=wide_anchor_chunks)
     observations = observation_bytes(shape, chunk, halo, observation_bytes_per_node)
     resident = math.ceil(field * _WRITE_BACK_FACTOR)
     if available is None:
@@ -168,6 +188,7 @@ def plan_memory(
         reserve_bytes=reserve,
         usable_bytes=usable,
         field_bytes=field,
+        wide_anchor_chunks=None if wide_anchor_chunks is None else int(wide_anchor_chunks),
         observation_bytes=observations,
         field_cache_bytes=field_cache,
         observation_cache_bytes=observation_cache,

@@ -2,43 +2,23 @@
 
 import argparse
 import hashlib
-import io
 import json
 import math
+import os
+import shutil
 import subprocess
+import sys
 import tempfile
 from fractions import Fraction
+from itertools import product
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
+from certificate_inputs import grid_rows, node, rational, sha256, unique_keys
 
 PROJECT = Path(__file__).resolve().parents[1]
-
-
-def sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def unique_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate problem key: {key}")
-        result[key] = value
-    return result
-
-
-def rational(value):
-    if type(value) not in (int, str):
-        raise ValueError("use integers or exact rational strings such as '3/8' in the specification")
-    return Fraction(value)
-
-
-def node(index, count):
-    if type(index) is not int or not 0 <= index < count:
-        raise ValueError("node outside the declared flat ZYX grid")
-    return index
+sys.path.insert(0, str(PROJECT.parents[1] / "src"))
 
 
 def scaled(values):
@@ -55,7 +35,7 @@ def field_literal(values):
     return f"⟨fun i => ({lean_list(numbers)} : List Int)[i]?.getD 0, {denominator}, by decide⟩"
 
 
-def checkpoint_field(root):
+def checkpoint_field(root, destination):
     """Read the same decoded numbers as BlockStore while holding its writer lease."""
     from field_store import BlockStore
 
@@ -70,8 +50,13 @@ def checkpoint_field(root):
         expected = math.prod((extent + chunk - 1) // chunk for extent in shape)
         if len(manifest["chunks"]) != expected:
             raise ValueError("checkpoint does not contain every owned chunk")
-        field = store.read([0, 0, 0], shape)
-    return field, hashlib.sha256(raw).hexdigest()
+        field = np.lib.format.open_memmap(destination, mode="w+", dtype=np.float64, shape=tuple(shape))
+        for lo in product(*(range(0, extent, chunk) for extent in shape)):
+            hi = tuple(min(a + chunk, n) for a, n in zip(lo, shape, strict=True))
+            core = tuple(slice(a, b) for a, b in zip(lo, hi, strict=True))
+            field[core] = store.read(lo, hi)
+        field.flush()
+    return raw
 
 
 def minimizing_witness(size, anchors, rows):
@@ -106,12 +91,12 @@ def minimizing_witness(size, anchors, rows):
     for row, col in reversed(list(zip(system[: len(pivots)], pivots, strict=True))):
         values[col] = (row[-1] - sum(row[j] * values[j] for j in range(col + 1, width))) / row[col]
     out = [anchors.get(i, Fraction(0)) for i in range(size)]
-    for node, value in zip(free, values, strict=True):
-        out[node] = value
+    for index, value in zip(free, values, strict=True):
+        out[index] = value
     return out
 
 
-def certificate(spec, array, budget, witness, field_limit=None, optimum=None):
+def certificate(spec, array, budget, witness, field_limit=None, optimum=None, legacy=False, residual=False):
     dims = spec["shape_zyx"]
     if not isinstance(dims, list) or len(dims) != 3 or any(type(d) is not int or d <= 0 for d in dims):
         raise ValueError("expected three positive ZYX dimensions")
@@ -175,7 +160,8 @@ def certificate(spec, array, budget, witness, field_limit=None, optimum=None):
     candidate = field_literal([Fraction.from_float(float(v)) for v in array.flat])
     fixed = field_literal([anchors.get(i, Fraction(0)) for i in range(size)])
     n = int(size)
-    header = f"""import WindingPilot.DualBound
+    module = "ResidualAccuracy" if residual else "DualBound"
+    header = f"""import WindingPilot.{module}
 open WindingPilot.Optimality WindingPilot.DualBound
 open WindingPilot.Energy (Row)
 set_option maxRecDepth 100000
@@ -186,23 +172,45 @@ def p : Problem := ⟨List.range {n}, rows, fun i => !({lean_list(anchors)} : Li
 def x : QField := {candidate}
 """
     nz, ny, nx = dims
+    if legacy and (anchors or any(sum(c.values()) for c, _, _ in rows)):
+        raise ValueError("legacy requires a translation-invariant objective and the median gauge")
     if field_limit is not None:
         if budget is not None or witness is not None or field_limit < 0:
             raise ValueError("field accuracy needs its own nonnegative budget")
+        if residual:
+            if not isinstance(optimum, dict) or set(optimum) - {"radius", "reference"} or "radius" not in optimum:
+                raise ValueError("residual accuracy needs positive radii and optionally an exact reference")
+            radii = optimum["radius"]
+            if not isinstance(radii, list) or len(radii) != n:
+                raise ValueError("provide a radius for every flat ZYX node")
+            radii = [rational(value) for value in radii]
+            optimum = optimum.get("reference")
         if optimum is None:
             if n > 256:
                 raise ValueError("provide an exact minimizing witness for volumes above 256 nodes")
             values = minimizing_witness(n, anchors, rows)
+            if legacy:
+                median = sorted(values)[(n - 1) // 2]
+                values = [value - median for value in values]
         elif isinstance(optimum, list) and len(optimum) == n:
             values = [rational(value) for value in optimum]
         else:
             raise ValueError("provide one exact minimizing value per node")
         reference = field_literal(values)
+        claim = (
+            f"checkLegacy_sound {nz} {ny} {nx} p x y limit (by decide)"
+            if legacy
+            else f"checkFieldBudget_sound {nz} {ny} {nx} p x y limit (by decide)"
+        )
+        extra = ""
+        if residual:
+            extra = f"def radius : QField := {field_literal(radii)}\n"
+            claim = f"WindingPilot.ResidualAccuracy.sound {nz} {ny} {nx} p x radius y limit (by decide)"
         return (
             header
             + f"""def y : QField := {reference}
 def limit : Budget := ⟨{field_limit.numerator}, {field_limit.denominator}, by decide⟩
-example := checkFieldBudget_sound {nz} {ny} {nx} p x y limit (by decide)
+{extra}example := {claim}
 """
         )
     if budget is None:
@@ -231,6 +239,199 @@ example := acceptsVolume_sound {nz} {ny} {nx} p x witness limit (by decide)
     )
 
 
+def robust_certificate(spec, array, limit, witness):
+    """Append free group centers and certify the exact joint robust loss."""
+    dims = spec["shape_zyx"]
+    if (
+        not isinstance(dims, list)
+        or len(dims) != 3
+        or any(type(d) is not int or d <= 0 for d in dims)
+        or array.shape != tuple(dims)
+        or array.dtype.kind != "f"
+        or array.dtype.itemsize not in (4, 8)
+        or not np.isfinite(array).all()
+    ):
+        raise ValueError("candidate must be a matching finite FP32/FP64 field")
+    if set(spec) - {"shape_zyx", "anchors", "observations", "sources"}:
+        raise ValueError("unrecognized robust problem keys")
+    if not isinstance(witness, dict) or set(witness) != {"reference", "reference_centers", "candidate_centers"}:
+        raise ValueError("provide a rational reference field and both sets of group centers")
+    size = array.size
+    anchors = {}
+    for i, value in spec["anchors"]:
+        i = node(i, size)
+        if i in anchors:
+            raise ValueError("duplicate hard anchor")
+        anchors[i] = rational(value)
+
+    entries = []
+    groups = {}
+    for row in spec["observations"]:
+        keys = set(row)
+        if keys - {"delta", "group"} != {"terms", "target", "weight", "loss"}:
+            raise ValueError("a robust observation requires terms, target, weight and loss")
+        loss = row["loss"]
+        if loss not in ("square", "huber", "lower_hinge") or ("delta" in row) != (loss == "huber"):
+            raise ValueError("unsupported loss or threshold")
+        delta = rational(row["delta"]) if loss == "huber" else Fraction(0)
+        weight = rational(row["weight"])
+        if weight < 0 or (loss == "huber" and delta <= 0):
+            raise ValueError("invalid weight or Huber threshold")
+        coeffs = {}
+        for i, coefficient in row["terms"]:
+            i = node(i, size)
+            coeffs[i] = coeffs.get(i, 0) + rational(coefficient)
+        if "group" in row:
+            group = row["group"]
+            if loss == "lower_hinge" or type(group) is not int or group < 0:
+                raise ValueError("invalid group for robust observation")
+            if weight:
+                center = groups.setdefault(group, size + len(groups))
+                coeffs[center] = Fraction(-1)
+        if weight:
+            entries.append(
+                (sorted((i, c) for i, c in coeffs.items() if c), rational(row["target"]), weight, loss, delta)
+            )
+    if not entries:
+        raise ValueError("robust problem requires a positive-weight objective")
+    scale = math.lcm(*(q.denominator for terms, t, _, _, d in entries for q in (t, d, *(c for _, c in terms))))
+    weights, weight_scale = scaled([w for _, _, w, _, _ in entries])
+    rows = {}
+    serialized = []
+    for (terms, target, _, loss, delta), weight in zip(entries, weights, strict=True):
+        key = (tuple((i, int(c * scale)) for i, c in terms), int(target * scale), weight)
+        model = {
+            "square": "Loss.square",
+            "lower_hinge": "Loss.lowerHinge",
+            "huber": f"Loss.huber {int(delta * scale)}",
+        }[loss]
+        if rows.setdefault(key, model) != model:
+            raise ValueError("identical robust rows must use the same loss")
+        serialized.append(key)
+    row_values = []
+    for terms, target, weight in serialized:
+        support = lean_list(f"({i}, {c})" for i, c in terms)
+        row_values.append(f"(⟨{weight}, coeff {support}, {target}⟩, {rows[(terms, target, weight)]})")
+
+    def centers(key):
+        values = witness[key]
+        if not isinstance(values, dict) or set(values) != {str(g) for g in groups}:
+            raise ValueError("centers must match all positive-weight groups")
+        return [rational(values[str(g)]) for g in groups]
+
+    if not isinstance(witness["reference"], list) or len(witness["reference"]) != size:
+        raise ValueError("reference must provide an exact value for every node")
+    reference = [rational(v) for v in witness["reference"]] + centers("reference_centers")
+    candidate = [Fraction.from_float(float(v)) for v in array.flat] + centers("candidate_centers")
+    n = size + len(groups)
+    fixed = field_literal([anchors.get(i, Fraction(0)) for i in range(n)])
+    scaled_limit = limit * scale**2 * weight_scale
+    nz, ny, nx = dims
+    return f"""import WindingPilot.Robust
+open WindingPilot.Optimality WindingPilot.Robust
+open WindingPilot.Energy (Row)
+open WindingPilot.DualBound (Budget)
+set_option maxRecDepth 100000
+def coeff (terms : List (Nat × Int)) (i : Nat) : Int :=
+  ((terms.find? fun t => t.1 == i).map Prod.snd).getD 0
+def rows : List (Row × Loss) := {lean_list(row_values)}
+def p : Problem := ⟨List.range {n}, rows.map Prod.fst,
+  fun i => !({lean_list(anchors)} : List Nat).contains i, {fixed}⟩
+def loss (r : Row) : Loss :=
+  ((rows.find? fun e => r.weight == e.1.weight && r.target == e.1.target &&
+    (List.range {n}).all fun i => r.coeff i == e.1.coeff i).map Prod.snd).getD Loss.square
+def x : QField := {field_literal(candidate)}
+def y : QField := {field_literal(reference)}
+def limit : Budget := ⟨{scaled_limit.numerator}, {scaled_limit.denominator}, by decide⟩
+example := checkGap_sound {nz} {ny} {nx} {len(groups)} p loss x y limit (by decide)
+"""
+
+
+def arrival_certificate(spec, array, limit):
+    """Construct an exact finite ray witness from independently declared stencils."""
+    if set(spec) - {"shape_zyx", "seeds", "rays", "offsets", "sources"}:
+        raise ValueError("unrecognized arrival problem keys")
+    dims = spec["shape_zyx"]
+    if (
+        not isinstance(dims, list)
+        or len(dims) != 3
+        or any(type(d) is not int or d <= 0 for d in dims)
+        or array.shape != tuple(dims)
+        or array.dtype.kind != "f"
+        or array.dtype.itemsize not in (4, 8)
+        or np.isinf(array).any()
+    ):
+        raise ValueError("candidate must be a matching FP32/FP64 arrival field with NaN for unknown nodes")
+    size = array.size
+    seeds = {node(index, size) for index in spec["seeds"]}
+    if not seeds or len(seeds) != len(spec["seeds"]):
+        raise ValueError("arrival seeds must be nonempty and unique")
+    rays = [[] for _ in range(size)]
+    for entry in spec["rays"]:
+        if set(entry) != {"node", "cost", "slots"}:
+            raise ValueError("an arrival ray requires node, cost and slots")
+        cost = rational(entry["cost"])
+        slots = [(node(index, size), rational(weight)) for index, weight in entry["slots"]]
+        if cost <= 0 or not slots or any(weight <= 0 for _, weight in slots):
+            raise ValueError("arrival ray requires positive cost and weights")
+        rays[node(entry["node"], size)].append((cost, slots))
+
+    values = [Fraction(0) if i in seeds else None for i in range(size)]
+    ranks = [0] * size
+    # A finite minimizing tree that admits ranked shared choices needs at most
+    # size levels. Lean independently checks closure and every lower inequality.
+    for depth in range(1, size):
+        updated = values.copy()
+        for i, options in enumerate(rays):
+            if i in seeds:
+                continue
+            arrivals = [
+                cost + sum((weight * values[j] for j, weight in slots), Fraction(0))
+                for cost, slots in options
+                if all(values[j] is not None for j, _ in slots)
+            ]
+            if arrivals:
+                best = min(arrivals)
+                if values[i] is None or best < values[i]:
+                    updated[i] = best
+                    ranks[i] = depth
+        if updated == values:
+            break
+        values = updated
+    known = [i for i, value in enumerate(values) if value is not None]
+    offsets = [rational(v) for v in spec.get("offsets", [0] * size)]
+    if len(offsets) != size:
+        raise ValueError("provide one common-chart offset per node")
+    if known != np.flatnonzero(np.isfinite(array.ravel())).tolist():
+        raise ValueError("candidate finite mask differs from the arrival witness")
+    observed = [
+        Fraction.from_float(float(v)) + offset if np.isfinite(v) else Fraction(0)
+        for v, offset in zip(array.flat, offsets, strict=True)
+    ]
+    ray_rows = []
+    for options in rays:
+        serialized = []
+        for cost, slots in options:
+            terms, den = scaled([cost, *(w for _, w in slots)])
+            coefficients = lean_list(f"({i}, {w})" for (i, _), w in zip(slots, terms[1:], strict=True))
+            serialized.append(f"⟨{den}, {terms[0]}, {coefficients}⟩")
+        ray_rows.append(lean_list(serialized))
+    return f"""import WindingPilot.Arrival
+open WindingPilot.Arrival
+open WindingPilot.Optimality (QField)
+open WindingPilot.DualBound (Budget)
+set_option maxRecDepth 100000
+def d : Domain := ⟨{size}, fun i => ({lean_list(sorted(seeds))} : List Nat).contains i,
+  fun i => ({lean_list(ray_rows)} : List (List Ray))[i]?.getD []⟩
+def known (i : Nat) := ({lean_list(known)} : List Nat).contains i
+def rank (i : Nat) := ({lean_list(ranks)} : List Nat)[i]?.getD 0
+def reference : QField := {field_literal([v if v is not None else Fraction(0) for v in values])}
+def candidate : QField := {field_literal(observed)}
+def limit : Budget := ⟨{limit.numerator}, {limit.denominator}, by decide⟩
+example := sound d known rank reference candidate limit (by decide)
+"""
+
+
 def request_options(raw, spec_bytes, optimum):
     request = json.loads(raw, object_pairs_hook=unique_keys)
     if not isinstance(request, dict) or request.get("version") != 1:
@@ -243,15 +444,50 @@ def request_options(raw, spec_bytes, optimum):
             if request.keys() != keys or optimum is not None:
                 raise ValueError("unexpected exact-minimum options")
             return None
-        case "max_error_turns":
+        case "robust_energy_gap":
+            if request.keys() != keys | {"energy_budget"} or optimum is None:
+                raise ValueError("robust accuracy requires an energy budget and a joint witness")
+            tolerance = rational(request["energy_budget"])
+            if tolerance < 0:
+                raise ValueError("invalid robust energy budget")
+            return tolerance
+        case "arrival_max_error":
+            if request.keys() != keys | {"tolerance"} or optimum is not None:
+                raise ValueError("arrival accuracy requires a tolerance in arrival units")
+            tolerance = rational(request["tolerance"])
+            if tolerance < 0:
+                raise ValueError("invalid arrival tolerance")
+            return tolerance
+        case "max_error_turns" | "legacy_max_error_turns" | "residual_max_error_turns":
             if request.keys() != keys | {"tolerance", "raw_units_per_turn"}:
                 raise ValueError("field accuracy requires tolerance and calibration")
+            if request["property"] == "residual_max_error_turns" and optimum is None:
+                raise ValueError("residual accuracy requires a radius witness")
             tolerance, step = rational(request["tolerance"]), rational(request["raw_units_per_turn"])
             if tolerance < 0 or step <= 0:
                 raise ValueError("invalid tolerance or calibration")
             return tolerance * step
         case _:
             raise ValueError("unknown verification property")
+
+
+def publish_certificate(path, field_path, files):
+    """Publish a complete bundle once, without replacing an earlier certificate."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        candidate = Path(staging) / "certificate.zip"
+        with candidate.open("wb") as stream:
+            with ZipFile(stream, "w", compression=ZIP_DEFLATED) as bundle:
+                bundle.write(field_path, "field.npy")
+                for name, payload in files.items():
+                    bundle.writestr(name, payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(candidate, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 def main(argv=None):
@@ -264,30 +500,41 @@ def main(argv=None):
     parser.add_argument("--request", type=Path, help="independent, versioned request pinning the problem digest")
     parser.add_argument("--request-sha256", help="expected digest from a separately trusted request")
     parser.add_argument("--optimum", type=Path, help="exact rational minimizer witness for a field budget")
+    parser.add_argument(
+        "--publish", type=Path, help="atomically publish the verified field, proof and receipt as a ZIP"
+    )
     args = parser.parse_args(argv)
+    if args.publish and not args.request_sha256:
+        parser.error("publishing requires an independently pinned request digest")
     if (args.request and (args.budget is not None or args.witness)) or (
         (args.optimum or args.request_sha256) and not args.request
     ):
         parser.error("use the versioned request independently of the legacy energy options")
+    if args.field.is_dir() and not args.request:
+        parser.error("checkpoint verification requires an independent request")
+    with tempfile.TemporaryDirectory() as tmp:
+        return verify(args, Path(tmp))
+
+
+def verify(args, work):
+    """Stage the exact snapshot used for the digest, Lean input and publication."""
     # Hash the same bytes we parse and certify, including the candidate array header.
     raw = args.spec.read_bytes()
     spec = json.loads(raw, object_pairs_hook=unique_keys)
     if not isinstance(spec, dict):
         raise ValueError("expected a JSON problem object")
-    is_checkpoint = args.field.is_dir()
-    if is_checkpoint and not args.request:
-        parser.error("checkpoint verification requires an independent request")
     receipt = {"spec_sha256": hashlib.sha256(raw).hexdigest()}
-    if is_checkpoint:
-        array, generation = checkpoint_field(args.field)
-        receipt["checkpoint_sha256"] = generation
-        canonical = io.BytesIO()
-        np.save(canonical, array, allow_pickle=False)
-        field_bytes = canonical.getvalue()
+    field_path = work / "field.npy"
+    checkpoint = None
+    if args.field.is_dir():
+        checkpoint = checkpoint_field(args.field, field_path)
+        receipt["checkpoint_sha256"] = hashlib.sha256(checkpoint).hexdigest()
     else:
-        field_bytes = args.field.read_bytes()
-        array = np.load(io.BytesIO(field_bytes), allow_pickle=False)
-    receipt["field_sha256"] = hashlib.sha256(field_bytes).hexdigest()
+        shutil.copyfile(args.field, field_path)
+    array = np.load(field_path, mmap_mode="r", allow_pickle=False)
+    if not isinstance(array, np.ndarray):
+        raise ValueError("candidate must be a single NPY array")
+    receipt["field_sha256"] = sha256(field_path)
     optimum = None
     field_limit = None
     if args.optimum:
@@ -302,7 +549,20 @@ def main(argv=None):
         field_limit = request_options(request, raw, optimum)
         receipt["request_sha256"] = digest
         receipt["property"] = json.loads(request)["property"]
-        receipt["field_budget_raw"] = None if field_limit is None else str(field_limit)
+        key = "requested_energy_budget" if receipt["property"] == "robust_energy_gap" else "field_budget_raw"
+        receipt[key] = None if field_limit is None else str(field_limit)
+    legacy = receipt.get("property") == "legacy_max_error_turns"
+    if legacy and "grid" not in spec:
+        raise ValueError("legacy verification requires the declared nodal grid")
+    if "grid" in spec:
+        if not args.request or receipt["property"] == "arrival_max_error":
+            raise ValueError("nodal grid observations require a quadratic or robust request")
+        observations, derived_anchors = grid_rows(
+            spec, args.spec.parent, robust=receipt["property"] == "robust_energy_gap", legacy=legacy
+        )
+        spec = {k: v for k, v in spec.items() if k != "grid"}
+        spec["observations"] = observations + spec.get("observations", [])
+        spec["anchors"] = spec.get("anchors", []) + derived_anchors
     for source in spec.get("sources", []):
         if sha256(args.spec.parent / source["path"]) != source["sha256"]:
             raise ValueError(f"evidence hash mismatch: {source['path']}")
@@ -311,17 +571,30 @@ def main(argv=None):
         w = args.witness.read_bytes()
         witness = json.loads(w)
         receipt["witness_sha256"] = hashlib.sha256(w).hexdigest()
-    with tempfile.TemporaryDirectory() as work:
-        script = Path(work) / "Field.lean"
-        proof = certificate(spec, array, args.budget, witness, field_limit, optimum).encode()
-        script.write_bytes(proof)
-        receipt["proof_sha256"] = hashlib.sha256(proof).hexdigest()
-        if args.proof:
-            with args.proof.open("xb") as out:
-                out.write(proof)
-        run = subprocess.run(
-            ["lake", "env", "lean", "-DwarningAsError=true", str(script)], cwd=PROJECT, capture_output=True, text=True
-        )
+    script = work / "Field.lean"
+    if receipt.get("property") == "arrival_max_error":
+        proof = arrival_certificate(spec, array, field_limit).encode()
+    elif receipt.get("property") == "robust_energy_gap":
+        proof = robust_certificate(spec, array, field_limit, optimum).encode()
+    else:
+        proof = certificate(
+            spec,
+            array,
+            args.budget,
+            witness,
+            field_limit,
+            optimum,
+            legacy=legacy,
+            residual=receipt.get("property") == "residual_max_error_turns",
+        ).encode()
+    script.write_bytes(proof)
+    receipt["proof_sha256"] = hashlib.sha256(proof).hexdigest()
+    if args.proof:
+        with args.proof.open("xb") as out:
+            out.write(proof)
+    run = subprocess.run(
+        ["lake", "env", "lean", "-DwarningAsError=true", str(script)], cwd=PROJECT, capture_output=True, text=True
+    )
     receipt.update(
         certified=run.returncode == 0,
         verdict="certified" if run.returncode == 0 else "inconclusive",
@@ -329,6 +602,18 @@ def main(argv=None):
     )
     if run.returncode:
         receipt["kernel_diagnostic"] = (run.stdout + run.stderr).strip()
+    if args.publish and receipt["certified"]:
+        files = {
+            "request.json": request,
+            "problem.json": raw,
+            "certificate.lean": proof,
+            "receipt.json": json.dumps(receipt, indent=2).encode(),
+        }
+        if args.optimum:
+            files["witness.json"] = raw_optimum
+        if checkpoint is not None:
+            files["checkpoint.json"] = checkpoint
+        publish_certificate(args.publish, field_path, files)
     print(json.dumps(receipt, indent=2))
     return int(run.returncode != 0)
 

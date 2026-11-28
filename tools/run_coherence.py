@@ -8,6 +8,7 @@ local: native geometry/separation and unsigned arrival, bounded observation crop
 
 import argparse
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -840,6 +841,59 @@ def local_run(dataset, out, device):
     )
 
 
+def certify_outputs(root, plan, destination):
+    """Verify selected persisted products against requests supplied outside the solver."""
+    from field_store import atomic_json
+
+    requests = json.loads(plan.read_bytes())
+    if not isinstance(requests, dict) or not requests:
+        raise ValueError("certification plan needs at least one persisted field")
+    commands = []
+    names = set()
+    root = root.resolve()
+    for produced, declaration in requests.items():
+        field = (root / produced).resolve()
+        if field == root or not field.is_relative_to(root):
+            raise ValueError("certification field must be within the solver output")
+        if set(declaration) not in (
+            {"spec", "request", "request_sha256"},
+            {"spec", "request", "request_sha256", "optimum"},
+        ):
+            raise ValueError("certificate entry needs a spec, request and independently pinned request digest")
+        name = field.stem + ".zip"
+        if name in names:
+            raise ValueError("certification plan produces duplicate bundle names")
+        names.add(name)
+        cmd = [
+            sys.executable,
+            str(BASE / "formal/lean/scripts/certify_field.py"),
+            str((plan.parent / declaration["spec"]).resolve()),
+            str(field),
+            "--request",
+            str((plan.parent / declaration["request"]).resolve()),
+            "--request-sha256",
+            declaration["request_sha256"],
+            "--publish",
+            str(destination / name),
+        ]
+        if "optimum" in declaration:
+            cmd.extend(["--optimum", str((plan.parent / declaration["optimum"]).resolve())])
+        commands.append((produced, name, cmd))
+    if destination.resolve().is_relative_to(root):
+        raise ValueError("certificate bundle directory must sit outside the solver output")
+    destination.mkdir(exist_ok=False)
+    results = {}
+    for produced, name, cmd in commands:
+        proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        if proc.returncode == 0:
+            results[produced] = {"name": name, "sha256": sha256(destination / name), "receipt": json.loads(proc.stdout)}
+        else:
+            results[produced] = {"certified": False, "diagnostic": (proc.stdout + proc.stderr).strip()}
+    accepted = all("receipt" in result for result in results.values())
+    atomic_json(destination / "CERTIFICATION.json", {"certified": accepted, "fields": results})
+    return accepted
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=("synthetic", "global", "local", "arrival-boundary", "continuous-pilot"))
@@ -848,7 +902,15 @@ def main():
     p.add_argument("--device", help="override configured solver device (otherwise CPU)")
     p.add_argument("--production", action="store_true")
     p.add_argument("--stages", nargs="+", choices=("B1", "B2", "B3", "B3-R", "B4"))
+    p.add_argument("--certificate-plan", type=Path, help="independent requests for selected field outputs")
+    p.add_argument("--certificate-output", type=Path, help="new directory for verified field bundles")
     a = p.parse_args()
+    if (a.certificate_plan is None) != (a.certificate_output is None):
+        p.error("provide both --certificate-plan and --certificate-output")
+    if a.certificate_output is not None and (
+        a.certificate_output.exists() or a.certificate_output.resolve().is_relative_to(a.output.resolve())
+    ):
+        p.error("certificate output must be a new directory outside the solver output")
     if a.mode == "synthetic":
         result = synthetic_run(a.output)
     else:
@@ -865,6 +927,8 @@ def main():
         else:
             result = local_run(dataset, a.output, device)
     print("DONE", json.dumps({k: v.get("converged") for k, v in result["cases"].items()}), flush=True)
+    if a.certificate_plan is not None and not certify_outputs(a.output, a.certificate_plan, a.certificate_output):
+        return 2
     return 0 if all(case.get("converged") is True for case in result["cases"].values()) else 2
 
 

@@ -1,3 +1,6 @@
+import WindingPilot.ResidualAccuracy
+import WindingPilot.Robust
+import WindingPilot.Arrival
 import WindingPilot.Examples
 import WindingPilot.Galerkin
 import WindingPilot.Residual
@@ -229,3 +232,37 @@ import WindingPilot.DualBound
 
 #print axioms WindingPilot.DualBound.acceptsVolume_sound
 #print axioms WindingPilot.DualBound.checkFieldBudget_sound
+#print axioms WindingPilot.Arrival.weighted_mono
+#print axioms WindingPilot.Arrival.cross_rhs
+#print axioms WindingPilot.Arrival.lower
+#print axioms WindingPilot.Arrival.chosen
+#print axioms WindingPilot.Arrival.sound
+#print axioms WindingPilot.Robust.score_legal
+#print axioms WindingPilot.Robust.score_product
+#print axioms WindingPilot.Robust.dual_difference
+#print axioms WindingPilot.Robust.dual_lower
+#print axioms WindingPilot.Robust.legal_scale
+#print axioms WindingPilot.Robust.scale_min
+#print axioms WindingPilot.Robust.scale_max
+#print axioms WindingPilot.Robust.score_scale
+#print axioms WindingPilot.Robust.dual_scale
+#print axioms WindingPilot.Robust.penalty_scale
+#print axioms WindingPilot.Robust.support_difference
+#print axioms WindingPilot.Robust.stationary_minimum
+#print axioms WindingPilot.Robust.checkGap_sound
+#print axioms WindingPilot.DualBound.checkLegacy_sound
+#print axioms WindingPilot.ResidualAccuracy.magnitude_nonneg
+#print axioms WindingPilot.ResidualAccuracy.magnitude_of_nonneg
+#print axioms WindingPilot.ResidualAccuracy.magnitude_neg
+#print axioms WindingPilot.ResidualAccuracy.magnitude_mul
+#print axioms WindingPilot.ResidualAccuracy.product_upper
+#print axioms WindingPilot.ResidualAccuracy.total_mono
+#print axioms WindingPilot.ResidualAccuracy.ratio_trans
+#print axioms WindingPilot.ResidualAccuracy.max_ratio
+#print axioms WindingPilot.ResidualAccuracy.max_ratio_error
+#print axioms WindingPilot.ResidualAccuracy.off_sum
+#print axioms WindingPilot.ResidualAccuracy.free_sum
+#print axioms WindingPilot.ResidualAccuracy.equation
+#print axioms WindingPilot.ResidualAccuracy.slack_scale
+#print axioms WindingPilot.ResidualAccuracy.enclosure
+#print axioms WindingPilot.ResidualAccuracy.sound

@@ -239,6 +239,23 @@ theorem checkFieldBudget_sound (nz ny nx : Nat) (p : Problem) (x y : QField) (li
   intro i hi
   exact of_decide_eq_true (List.all_eq_true.mp h.2 i hi)
 
+/-- Zero is the lower median, expressed as counts on signed numerators. -/
+def medianZero (p : Problem) (x : QField) : Bool :=
+  let middle := (p.nodes.length - 1) / 2
+  decide ((p.nodes.filter (fun i => decide (x.num i < 0))).length ≤ middle ∧
+    middle < (p.nodes.filter (fun i => decide (x.num i ≤ 0))).length)
+
+theorem checkLegacy_sound (nz ny nx : Nat) (p : Problem) (x y : QField) (limit : Budget)
+    (ok : (checkFieldBudget nz ny nx p x y limit && medianZero p x && medianZero p y) = true) :
+    medianZero p x = true ∧ medianZero p y = true ∧
+    Feasible p x ∧
+    (∀ z : QField, Feasible p z →
+      ((z.den : Int)*z.den) * objectiveNumerator p y ≤ ((y.den : Int)*y.den) * objectiveNumerator p z) ∧
+    WithinFieldBudget p x y limit := by
+  simp only [Bool.and_eq_true] at ok
+  have cert := checkFieldBudget_sound nz ny nx p x y limit ok.1.1
+  exact ⟨ok.1.2, ok.2, cert.2.2.1, cert.2.2.2.2⟩
+
 end WindingPilot.DualBound
 
 #print axioms WindingPilot.DualBound.checkEquilibrium_iff

@@ -178,6 +178,9 @@ every pull request. The coverage badge is a local snapshot (November 25, 2026: 1
 tests, 93.31%), not a live feed. Solver throughput work is recorded in the
 [developer notes](docs/dev/README.md).
 
+[Lean proofs and executable comparisons](formal/lean/README.md) cover the fibre pair selector
+and the raw two-level Schwarz operator assembled from grid edges and interpolated fibre pairs.
+
 Changes are listed in the [changelog](CHANGELOG.md).
 
 ## Contributing and data

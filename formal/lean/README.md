@@ -131,11 +131,13 @@ problem. A request with property `exact_minimum` needs version 1 and
 ```
 
 Supply `--optimum optimum.json` with one exact rational value per node in flat
-ZYX order. Lean checks the witness as a global minimizer and checks every
+ZYX order, or let the checker propose one by rational elimination for up to 256
+nodes. The limit bounds the cost of witness generation. Lean checks the witness as a global minimizer and checks every
 decoded candidate value against it in the requested units. For objectives
 with multiple minimizers this certifies distance to the supplied minimizer.
 The trusted request must come from the consumer or an independently frozen
-test. A replacement request can describe a different problem and guarantee.
+test. Use `--request-sha256` when the expected request digest is available
+separately.
 
 The field argument accepts an NPY or a BlockStore directory for this mode.
 The latter requires the core Python dependencies. The checker holds the

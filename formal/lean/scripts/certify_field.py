@@ -74,6 +74,43 @@ def checkpoint_field(root):
     return field, hashlib.sha256(raw).hexdigest()
 
 
+def minimizing_witness(size, anchors, rows):
+    """Propose an exact solution of the small, reduced normal equations."""
+    free = [index for index in range(size) if index not in anchors]
+    columns = {node: column for column, node in enumerate(free)}
+    width = len(free)
+    system = [[Fraction(0) for _ in range(width + 1)] for _ in free]
+    for terms, target, weight in rows:
+        target -= sum(coefficient * anchors[index] for index, coefficient in terms.items() if index in anchors)
+        local = [(columns[index], coefficient) for index, coefficient in terms.items() if index in columns]
+        for i, ci in local:
+            system[i][-1] += weight * ci * target
+            for j, cj in local:
+                system[i][j] += weight * ci * cj
+
+    pivots = []
+    for col in range(width):
+        top = len(pivots)
+        pivot = next((i for i in range(top, width) if system[i][col]), None)
+        if pivot is None:
+            continue
+        system[top], system[pivot] = system[pivot], system[top]
+        row = system[top]
+        divisor = row[col]
+        for i in range(top + 1, width):
+            factor = system[i][col] / divisor
+            if factor:
+                system[i][col:] = [a - factor * b for a, b in zip(system[i][col:], row[col:], strict=True)]
+        pivots.append(col)
+    values = [Fraction(0)] * width
+    for row, col in reversed(list(zip(system[: len(pivots)], pivots, strict=True))):
+        values[col] = (row[-1] - sum(row[j] * values[j] for j in range(col + 1, width))) / row[col]
+    out = [anchors.get(i, Fraction(0)) for i in range(size)]
+    for node, value in zip(free, values, strict=True):
+        out[node] = value
+    return out
+
+
 def certificate(spec, array, budget, witness, field_limit=None, optimum=None):
     dims = spec["shape_zyx"]
     if not isinstance(dims, list) or len(dims) != 3 or any(type(d) is not int or d <= 0 for d in dims):
@@ -152,9 +189,15 @@ def x : QField := {candidate}
     if field_limit is not None:
         if budget is not None or witness is not None or field_limit < 0:
             raise ValueError("field accuracy needs its own nonnegative budget")
-        if not isinstance(optimum, list) or len(optimum) != n:
+        if optimum is None:
+            if n > 256:
+                raise ValueError("provide an exact minimizing witness for volumes above 256 nodes")
+            values = minimizing_witness(n, anchors, rows)
+        elif isinstance(optimum, list) and len(optimum) == n:
+            values = [rational(value) for value in optimum]
+        else:
             raise ValueError("provide one exact minimizing value per node")
-        reference = field_literal([rational(value) for value in optimum])
+        reference = field_literal(values)
         return (
             header
             + f"""def y : QField := {reference}
@@ -201,8 +244,8 @@ def request_options(raw, spec_bytes, optimum):
                 raise ValueError("unexpected exact-minimum options")
             return None
         case "max_error_turns":
-            if request.keys() != keys | {"tolerance", "raw_units_per_turn"} or optimum is None:
-                raise ValueError("field accuracy requires tolerance, calibration and a minimizing witness")
+            if request.keys() != keys | {"tolerance", "raw_units_per_turn"}:
+                raise ValueError("field accuracy requires tolerance and calibration")
             tolerance, step = rational(request["tolerance"]), rational(request["raw_units_per_turn"])
             if tolerance < 0 or step <= 0:
                 raise ValueError("invalid tolerance or calibration")

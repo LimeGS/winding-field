@@ -214,3 +214,34 @@ def test_grouped_request_checks_complete_weighted_consensus(tmp_path):
         )
         assert (run.returncode == 0) is expected
         assert json.loads(run.stdout)["certified"] is expected
+
+
+def test_generated_exact_witness_bounds_rounded_field_in_requested_units(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "scripts/certify_field.py"
+    spec, request, field = (tmp_path / name for name in ("problem.json", "request.json", "field.npy"))
+    spec.write_text(
+        json.dumps(
+            {
+                "shape_zyx": [1, 1, 1],
+                "anchors": [],
+                "observations": [{"terms": [[0, 3]], "target": 5, "weight": 1}],
+            }
+        )
+    )
+    np.save(field, np.array([[[5 / 3]]], dtype=np.float64))
+    options = {
+        "version": 1,
+        "property": "max_error_turns",
+        "spec_sha256": hashlib.sha256(spec.read_bytes()).hexdigest(),
+        "raw_units_per_turn": 2,
+    }
+    for tolerance, accepted in (("1/2000000000000000", True), ("1/2000000000000000000", False)):
+        request.write_text(json.dumps(dict(options, tolerance=tolerance)))
+        run = subprocess.run(
+            [sys.executable, str(script), str(spec), str(field), "--request", str(request)],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        assert json.loads(run.stdout)["certified"] is accepted
+        assert (run.returncode == 0) is accepted

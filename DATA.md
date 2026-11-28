@@ -14,8 +14,9 @@ path and SHA-256. Preserve its frozen population, calibration and original
 receipts. Store new output directories and their manifests with the data bundle;
 do not overwrite a previous run or regenerate its hashes to hide a mismatch.
 
-Research history, exploratory reports and prior release snapshots are maintained
-outside the public source tree. They are not installation dependencies.
+The [results page](docs/RESULTS.md) and [developer notes](docs/dev/README.md)
+summarize selected measurements. The corresponding run directories and
+frozen scientific inputs are kept separately.
 
 ## Public AFV sources
 
@@ -62,7 +63,7 @@ for W = −120, −100, −80, −60, −40 and −20. The W = −120 continuous
 surface is unavailable; masked and unmapped areas remain blank. The panel is
 marked **UNACCEPTED**, with physical sheet identity unverified. It credits
 Bruniss for AFV v2 and the Vesuvius Challenge for the Paris4 CT data. Its visual
-diagnostics are separate from the latest-checkpoint fibre table on the [results page](docs/RESULTS.md).
+diagnostics are separate from the fibre table on the [results page](docs/RESULTS.md).
 
 Image SHA-256: `d7946a44288c0aee055f6d3ad413bd40c7d28de3e41d97e19713df7874636e45`.
 The underlying data terms apply; the MIT code license does not relicense this

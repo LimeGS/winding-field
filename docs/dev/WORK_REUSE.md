@@ -1,14 +1,18 @@
 # Static work and PCG buffers
 
-Version 1.3.0.dev2 incorporates the residual-norm reuse and bounded prepared-block
+This implementation record describes the original reuse change in 1.3.0.dev2.
+See the [current block solver](../../src/block_solver.py) for supported options.
+
+Version 1.3.0.dev2 incorporated the residual-norm reuse and bounded prepared-block
 cache from upstream 9a7999f while preserving the core/CLI module separation at
 aa3e0d24. Numerical tolerances, dtypes, iteration/restart gates and the independent
 final true residual are unchanged. PCG output, residual, preconditioned residual,
 search direction and stencil scratch buffers are reused; arithmetic is not fused.
 Returned fields never alias these work buffers. PreparedField is single-caller.
 
-`solve_blocks(..., prepared_cache_bytes=0)` optionally retains a stable first-fit
-subset of block workspaces. `prepared_cache_stats` reports budget, hits/builds and
+The default `solve_blocks(..., prepared_cache_bytes=0)` disables reuse between
+visits. A positive budget can retain a stable first-fit subset of block
+workspaces. `prepared_cache_stats` reports budget, hits/builds and
 peak retained bytes/entries. Current retained entries are zero on exit. Budgets
 account conservatively for backing CPU/device storage, not allocator reservation,
 transient assembly or peak process memory. Cache state is never persisted and the
@@ -35,8 +39,8 @@ provider when static geometry/rows change.
 within the template byte budget; `restrict(lo, hi, store.nodes)` does this
 automatically. Neither route retains exterior field values. The v3 denied-key
 budget and status policies apply to opted-in callable providers as well as static
-stencils. Spectral PCG remains standalone-only for supported CPU float64 masks;
-block solves still require Jacobi.
+stencils. Spectral PCG is standalone-only for supported CPU float64 masks.
+The current block solver supports both Jacobi and AMG.
 
 The CLI owns the opt-in cross-version phase/throughput harness and integration
 documentation. Caching is not a universal speedup; measure cold setup, warm reuse,

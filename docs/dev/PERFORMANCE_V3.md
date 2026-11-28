@@ -1,5 +1,10 @@
 # Solver performance v3
 
+This is the November 4, 2026 experiment on the source snapshots recorded
+below. The examples and measurements describe those snapshots. For supported
+preconditioners and checkpoint behavior on a current checkout, see
+[Large volumes](../../README.md#large-volumes).
+
 ## Contracts and configuration
 
 CPU consensus application prepares ascending active row indices, active groups,
@@ -61,8 +66,8 @@ receipt = solve_blocks(
 )
 ```
 
-The block engine produces partial fixed-face masks; it deliberately accepts only
-Jacobi and rejects spectral before creating outputs. Jacobi is the invariant
+The block engine in the measured revision produced partial fixed-face masks
+and accepted only Jacobi. It rejected spectral before creating outputs. Jacobi was the invariant
 policy of the existing v1 block identity (including identities without an explicit
 field). It is also recorded in each solver receipt. No alternative policy can be
 resumed. Caller source/code identity validation remains mandatory and unchanged;
@@ -215,7 +220,7 @@ fixture. The gather plan raises retained cache+plan bytes from 50,688 to 212,512
 while reducing traced peak from 644,520 to 135,224 bytes. Full per-case memory,
 stage timings, first calls and constraint construction costs are in the raw JSON.
 
-Evidence root relative to this checkout:
+Evidence root in the original experiment workspace:
 `../../artifacts/perf-v3-20261104/final-balanced/`. It contains `provenance.json`,
 `summary.json`, one raw JSON per case, all measured fields, frozen source variants,
 and the executed harness. The two `harness-smoke*` directories are validation

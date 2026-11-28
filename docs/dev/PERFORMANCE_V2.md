@@ -1,5 +1,11 @@
 # Result-preserving performance v2
 
+This is the November 4, 2026 engineering record. Commands, module paths,
+test counts and timings refer to the source revisions and environment below.
+The [current benchmark guide](../../benchmarks/performance/README.md) covers
+the maintained CPU harness. The [Lean project](../../lean-verification/README.md)
+records the contracts implemented since this work.
+
 ## Scope and execution ledger
 
 Specification: November 4, 2026 user request, P1–P5. Baseline HEAD is exactly

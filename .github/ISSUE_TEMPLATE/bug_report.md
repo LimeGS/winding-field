@@ -18,7 +18,7 @@ labels: bug
 
 - OS and Python version:
 - Installed extras (`pip install -e ".[test]"` / `[all]` / other):
-- Commit or version:
+- Source commit or release tag (include the file hash for an installed wheel or sdist):
 
 **Does this touch a recorded result?**
 If yes, link the report/receipt that disagrees and say which number looks wrong.

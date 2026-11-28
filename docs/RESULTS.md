@@ -1,6 +1,6 @@
 # Results: fine-grid measurement (AFV v2, 19.2 µm)
 
-Measured on **October 20, 2026**, using the latest saved Paris4 fine-band
+Measured on **October 20, 2026**, using the saved Paris4 fine-band
 checkpoint and a frozen selection from
 [Bruniss's `fibers.afv`](https://dl.ash2txt.org/datasets/spiral_datasets/PHercParis4/fibers.afv),
 snapshot **2026-10-13 03:43:29 UTC**. See
@@ -32,8 +32,11 @@ three decimals.
 | 30–45 | 5,759 / 18,023 | 1.336 | 3.343 | 6.109 |
 
 **Interpretation:** drift grows with along-fibre distance, and substantial
-long-span errors remain. Statistics describe the covered pairs; unavailable
-pairs remain in the selected denominator. A constant field also has zero
+long-span errors remain. The 36.8% coverage uses selected pairs as its
+denominator. Median, p90 and p99 use only
+the covered pairs in each row. Comparing drift between two fields requires
+reporting each field's coverage and comparing errors on the same pair IDs.
+A constant field also has zero
 intrafibre drift, so this metric must be considered alongside separation and
 coverage.
 
@@ -47,7 +50,7 @@ not an independent holdout, physical validation or a final convergence claim.
 <summary>Fine-grid checkpoint and evaluation identities</summary>
 
 - Bruniss AFV v2: `1898ff5098f03a36e02c76efc5f6b3774b766b154bfc8faadca488459114c941`.
-- Latest fine checkpoint used in this measurement: `7dd87597ed8ce712cbd41f32b65d1039b158106c7c7da9a82fa1aca23fcc7dd9`.
+- Fine checkpoint used in this measurement: `7dd87597ed8ce712cbd41f32b65d1039b158106c7c7da9a82fa1aca23fcc7dd9`.
 - Frozen pair selection: `57f1554a97bf9519f5cacf37e53af7cb9b7b00473aa66ca8d927f889498cd8ee`.
 - Fine evaluation result: `80bf1a30c94f1c4c334461b7cd9d767b60a6acf524342173782fb622c22af834`.
 - Fine checkpoint evaluation adapter: `0a23fb0f33503a813bf1ec1adac729f31bcd2ed4344b6c683b245fe2de0c13c7`.

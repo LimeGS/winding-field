@@ -12,10 +12,23 @@ ruff format --check . && ruff check . && mypy
 python -m pytest -q --cov=src --cov-report=term-missing
 ```
 
-Target interpreters: Python 3.11 and 3.12; see the README quick start for supported platforms. Record user-visible changes in [CHANGELOG.md](CHANGELOG.md) under "Unreleased", and run `python tools/verify.py` before opening a pull request.
-Tests must stay CPU-only, synthetic and independent of live services. Install
-`".[all,dev]"` instead when also working with Zarr data. Surface and plotting
-tools are maintained in [winding-field-cli](https://github.com/LimeGS/winding-field-cli).
+The Audit workflow runs the Python suite on 3.11 and 3.12 with CPU PyTorch.
+Keep synthetic tests runnable on a CPU and independent of live services.
+Some kernel tests also exercise CUDA when it is available. The `test` extra
+includes Zarr. Use the `data` extra for a runtime installation with Zarr and
+numcodecs. Surface and plotting tools live in
+[winding-field-cli](https://github.com/LimeGS/winding-field-cli).
+
+Record user-visible changes under Unreleased in [CHANGELOG.md](CHANGELOG.md).
+Fetch the target branch and run `python tools/verify.py` before opening a
+pull request. Inspect the individual steps in `.verify/VERIFY.json`. The
+summary can say `PASS` when a baseline comparison has status `WARN` and when
+a difference appears in the candidate's `tools/verify-approved.json`.
+[Review checklist](REVIEW.md)
+
+For changes to mathematical contracts, the checker or its packaging, follow
+the [Lean verification guide](lean-verification/README.md#run-from-the-repository-root).
+The `proofs-and-bridges` check is required for merges into `main`.
 
 ## What a change should ship with
 
@@ -45,7 +58,8 @@ mypy                 # types; annotate new public interfaces and boundaries
 Suppressions must be narrow and explained in a comment. Keep comments for
 constraints and decisions the code cannot show, not for narrating the code.
 
-CI enforces a 90% statement-coverage floor across all `src/` modules. Use the
+The Audit test job enforces a 90% statement-coverage floor over `src/` in
+aggregate. Use the
 same command locally to find untested behavior:
 
 ```bash
@@ -71,9 +85,16 @@ synthetic example with `python -I` after installing each artifact, preventing
 checkout imports from masking missing files. Run that example when verifying
 a local installation too.
 
-The version in `pyproject.toml` identifies the installable library; scientific
-results also require a commit and the relevant evidence hashes. Breaking API
-changes bump the major version, compatible features bump the minor version,
+The Lean job installs the wheel and the sdist into separate virtual environments
+that share the runner's preinstalled dependencies. From outside the checkout,
+it checks that the verifier module resolves inside each environment, then tests
+acceptance of a known minimizer and rejection of a perturbed saved field with
+Elan on PATH. [Installed verifier test](tools/smoke_installed_certification.py)
+
+Record the commit and distribution hash to identify an installed build. The
+`v2.0.0b1` tag and the first post-tag revision shipping the Lean verifier have
+the same package version. Scientific results also require the relevant evidence
+hashes. Breaking API changes bump the major version, compatible features bump the minor version,
 and fixes bump the patch version. Keep migration notes with the change. No
 automated publication is configured.
 
@@ -86,8 +107,8 @@ automated publication is configured.
 - If a fix corrects a previously recorded result, describe the effect and
   preserve the old receipt alongside the correction in the external workspace.
 
-## What this project does not do
+## Releases
 
-No release cadence, no support SLA, no distributed package on PyPI. Treat the
-default branch as the source of truth and cite a commit when referring to a
-result.
+Use the tagged [GitHub releases](https://github.com/LimeGS/winding-field/releases)
+for released source. Use the commit and artifact hashes for a development build.
+Maintenance and release scheduling are best effort.

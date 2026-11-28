@@ -48,7 +48,12 @@ For a mixture of independent observations and several consensus groups, the mode
 
 ## Numerical correspondence
 
-An anchored two-node bridge saves and reloads two binary64 solver results. Lean decodes their persisted words and checks exact optimality in the first problem and an absolute energy gap of at most 10⁻²⁸ in the problem with minimizer 5/3. A one-turn displacement of the free node fails the second certificate. [Saved-field test](bridge/test_saved_optimality_bridge.py)
+A two-node bridge saves and reloads binary64 solver results with both hard anchors
+and absolute observations. In this fixture Lean decodes the persisted words and checks
+exact optimality for representable minimizers and an absolute energy gap of at most
+10⁻²⁸ for a free-node minimizer of 5/3. Moving that node by one turn fails the gap
+check. The general certificate generator described below decodes NPY in Python.
+[Saved-field test](bridge/test_saved_optimality_bridge.py)
 
 The kernel uses exact integers with denominators cleared. The Python bridge compares finite cases for NumPy fibre selection, raw FP64 Galerkin assembly, residuals, group restriction and the runner’s committed local and coarse energy steps. The restart test kills a solver subprocess under block and sweep checkpoints and compares the resumed and uninterrupted fields, chunk hashes and residual histories for FP32 and FP64 local solves. [Residual and consensus tests](bridge/test_residual_consensus_bridge.py) · [Energy-step tests](bridge/test_committed_energy_bridge.py) · [Restart test](../tests/test_schwarz_restart_contract.py)
 
@@ -56,7 +61,10 @@ The end-to-end precision benchmark compares the production runner against an ind
 
 ## Run from the repository root
 
-Install the core test dependencies for this checkout (Python 3.11 or 3.12) and make `lake` available through Elan. The toolchain version is pinned in [lean-toolchain](lean-toolchain). The proof project uses Lean's standard library.
+Install the core test dependencies for this checkout (Python 3.11 or 3.12)
+and make `lake` available through [Elan](https://github.com/leanprover/elan).
+Elan selects Lean 4.19.0 from [lean-toolchain](lean-toolchain). The proof
+project uses Lean's standard library.
 
 ```sh
 python -m pip install -e '.[test]'
@@ -65,7 +73,16 @@ python lean-verification/scripts/check_axioms.py
 python -m pytest -q lean-verification/bridge tests/test_fibre_selection.py tests/test_schwarz_restart_contract.py
 ```
 
-The audit checks the transitive dependencies of every declared theorem against the list of permitted Lean foundations. For the raw Galerkin matrix, each JSONL input line to `lean-verification/.lake/build/bin/galerkin_bridge` supplies `blocks` and `crops` (lists of fine-node ids), `free` (a Boolean mask), `weights`, `rows` (one coefficient vector per weight), and `prolongation` (one vector per fine node). Its output contains the integer matrices `global` and `assembled`.
+This is the local proof and bridge check. The required
+[GitHub Actions workflow](../.github/workflows/lean-pilot.yml) also checks
+exterior residuals, compares CPU precision against the reference, and runs
+the verifier from both installed distribution formats outside the checkout.
+
+The audit inventories named theorems and lemmas in `WindingPilot/*.lean`. It checks
+their transitive axioms against `propext`, `Classical.choice` and `Quot.sound`.
+Generated field proofs are checked on each verifier invocation.
+
+For the raw Galerkin matrix, each JSONL input line to `lean-verification/.lake/build/bin/galerkin_bridge` supplies `blocks` and `crops` (lists of fine-node ids), `free` (a Boolean mask), `weights`, `rows` (one coefficient vector per weight), and `prolongation` (one vector per fine node). Its output contains the integer matrices `global` and `assembled`.
 
 For example, fine node 1 is fixed in the following two-node grid. Both calculations give `[[3]]`.
 
@@ -95,16 +112,42 @@ and an FP32 or FP64 NPY produced by any solver. From the repository root run:
 python lean-verification/scripts/certify_field.py problem.json field.npy --proof result.lean
 ```
 
-For a two-node field with a zero edge increment and an absolute observation of 2 on node 1,
-the following problem has exact solution `[2,2]`. Indices are flat C-order ZYX. Each row
-describes the signed sum of its nodal terms, its target and its nonnegative weight.
+For a runnable example, assume independent observations that the difference
+between two adjacent nodes is zero and the second node equals 2. The exact
+solution is `[2, 2]`. With an [installed verifier](#installed-verifier) or
+the built editable checkout, run:
 
-```json
-{"shape_zyx":[1,1,2],"anchors":[],"observations":[
-  {"terms":[[0,-1],[1,1]],"target":0,"weight":1},
-  {"terms":[[1,1]],"target":2,"weight":1}
+```sh
+python - <<'PY'
+import hashlib, json, subprocess, sys, tempfile
+from pathlib import Path
+import numpy as np
+
+problem = {"shape_zyx": [1, 1, 2], "anchors": [], "observations": [
+    {"terms": [[0, -1], [1, 1]], "target": 0, "weight": 1},
+    {"terms": [[1, 1]], "target": 2, "weight": 1},
 ]}
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    spec = root / "problem.json"
+    spec.write_text(json.dumps(problem))
+    request = {"version": 1, "property": "exact_minimum",
+               "spec_sha256": hashlib.sha256(spec.read_bytes()).hexdigest()}
+    (root / "request.json").write_text(json.dumps(request))
+    for candidate, expected in [([2., 2.], True), ([2., 3.], False)]:
+        np.save(root / "field.npy", np.array(candidate).reshape(1, 1, 2))
+        run = subprocess.run([sys.executable, "-m", "field_certification",
+                              "problem.json", "field.npy", "--request", "request.json"],
+                             cwd=root, capture_output=True, text=True)
+        if run.returncode != int(not expected) or json.loads(run.stdout)["certified"] != expected:
+            raise RuntimeError(run.stdout + run.stderr)
+        print(candidate, "certified =", expected)
+PY
 ```
+
+The two lines end in `True` and `False`, respectively. Each observation row
+uses flat C-order ZYX node indices, signed coefficients, a target and a
+nonnegative weight.
 
 Use integers or rational strings (e.g. `"3/8"`) for measured quantities, and
 `[node,value]` entries for hard anchors. Optional `sources` entries bind supporting files by
@@ -112,13 +155,20 @@ Use integers or rational strings (e.g. `"3/8"`) for measured quantities, and
 node exactly once and converts the finite floats to their exact dyadic values. By default it
 checks global optimality. For a bound on absolute excess weighted energy, supply
 `--budget 1/1000000 --witness flux.json`, where the witness is a list of exact values in
-observation units, one per row, in the same order. It must balance on free nodes.
+observation units, one per independent row in the same order. The weighted
+witness must balance on free nodes. Duplicate observations require equal
+witness values.
 The zero witness is always balanced and gives a loose upper bound equal to the candidate energy.
 The kernel checks the generated integer problem. Clearing denominators scales the budget by
 the same factor as the objective. The receipt binds the field, problem and generated proof by
 SHA-256; rejection returns a nonzero exit code. The JSON/NPY translation is part of the
 trusted bridge. This tool checks supplied affine observations. It cannot infer input
 completeness, CT calibration or anatomical sheet identity from their hashes.
+
+Exact optimality allows multiple solutions. For example, with two free nodes
+and only the equation `x₁ − x₀ = 1`, both `[0, 1]` and `[100, 101]` are exact
+minimizers. A field-level guarantee needs an independently justified gauge
+or a stated comparison to a particular minimizer.
 
 ### Pin the request and check the maximum field error
 
@@ -135,17 +185,29 @@ ZYX order, or let the checker propose one by rational elimination for up to 256
 nodes. The limit bounds the cost of witness generation. Lean checks the witness as a global minimizer and checks every
 decoded candidate value against it in the requested units. For objectives
 with multiple minimizers this certifies distance to the supplied minimizer.
+The version-1 request pins the problem and tolerance. It has no field for
+the minimizer's digest. If a particular member of a nonunique solution
+family matters, encode its gauge in the independent problem or independently
+pin the witness and compare its hash to the receipt's `optimum_sha256`.
 The trusted request must come from the consumer or an independently frozen
 test. Use `--request-sha256` when the expected request digest is available
 separately.
 
-The field argument accepts an NPY or a BlockStore directory for this mode.
-The latter requires the core Python dependencies. The checker holds the
-writer lease during decoding, requires every owned chunk, and records the
-checkpoint manifest digest. Its field digest identifies the canonical NPY
-encoding of the decoded snapshot. This path decodes one chunk at a time into a temporary, memory-mapped
-NPY and uses the core codec as a trusted reader. Proof generation and the
-Lean checker still construct a whole-volume model.
+With a versioned request, the field argument accepts an NPY or a BlockStore
+directory. For a checkpoint the checker holds the writer lease during
+decoding, requires every owned chunk, and records the checkpoint manifest
+digest. Its field digest identifies the canonical NPY encoding of the decoded
+snapshot. The core codec is a trusted reader and decodes one chunk at a time
+into a temporary, memory-mapped NPY. This checks the stored numerical field
+over the full rectangular grid. For an in-progress Schwarz sweep, it checks
+the values already written to the chunks. The residual theorem's virtual
+iterate can also include a coarse correction awaiting its write. Observed
+support and the solver's sweep status are separate properties. For a bare NPY or BlockStore, grid placement
+and units come from the independent specification. A CLI merge directory
+additionally binds its published geometry as described below.
+The nodewise error check still builds a
+whole-volume proof model. Exact independent quadratic rows can use the
+[owner mode](#owner-proofs-and-configured-publication).
 
 Quadratic observations can include a nonnegative integer `group`. The
 checker expands each complete group's weighted variance into rational pair
@@ -157,13 +219,16 @@ The legacy dual witness format still requires independent rows.
 
 A versioned quadratic or robust problem may supply `grid` with exact
 `spacing_xyz`, optional `origin_xyz`, and `target` and `weights` operands.
-Each operand supplies a relative NPY `path` and its `sha256`. The checker
+Each operand supplies a relative NPY `path` and its `sha256`. Targets must be
+finite FP32 or FP64 arrays of shape `(Z,Y,X,3)` with XYZ components. Weights
+must be finite, strictly positive FP32 or FP64 arrays of shape `(Z,Y,X)`. The checker
 rebuilds the adjacent-node rows from the original nodal values, before solver
 casts. An optional `fibres` list declares `to_xyz` and optional `from_xyz`
 endpoints with `target` and `weight`. The checker builds exact trilinear
 coefficients, including node and boundary cases. Additional explicit
-`observations` are allowed. This schema takes the selected fibres and
-nodal maps as premises. It does not derive them from raw CT or AFV.
+`observations` are allowed. Nodal target and weight maps are supplied
+inputs. Optional `grid.ct` and `grid.afv` reconstruct the limited anchor and
+fibre constraints described below.
 
 Pass `--request-sha256` from a trusted request and `--publish result.zip` to
 create a bundle containing the field bytes (canonical decoded NPY for a
@@ -189,17 +254,16 @@ admissible ray after elimination of the self coefficient. The checker
 finds candidate ranks and exact values and proves that each finite node has
 an attained minimizing ray tree and that every other node lacks a finite
 tree. The result bounds error in the persisted chart-local field after
-accounting for offsets. Cyclic minimizers without a finite ranked witness
+accounting for offsets. Store NaN at each unreachable node and finite FP32
+or FP64 values at reachable nodes. Cyclic minimizers without a finite ranked witness
 can leave the check inconclusive. Ray construction from raw directors,
 masks and CT is outside this certificate.
 
-The coherence runner optionally accepts `--certificate-plan plans.json
---certificate-output seals`. The plan maps paths within its output directory
-to objects containing `spec`, `request`, `request_sha256` and optional
-`optimum`. Input paths are relative to the plan. Bundles go to a new
-directory outside the numerical outputs. The runner exits unsuccessfully if
-any requested check fails and records outcomes in `CERTIFICATION.json`.
-Coverage is limited to the explicitly requested paths.
+The coherence runner accepts an explicit
+`--certificate-plan plans.json --certificate-output seals` pair. See
+[configured publication](#owner-proofs-and-configured-publication) for the plan
+format, which fields are required when the dataset pins the plan, and where
+the runner publishes the receipts.
 
 A `legacy_max_error_turns` request uses the same units and tolerance schema
 as `max_error_turns` and requires a nodal `grid` specification. The independent
@@ -209,9 +273,11 @@ the delivered field and the reference in addition to their nodewise distance.
 A `residual_max_error_turns` request also takes a joint `--optimum` object
 with `radius` (one rational enclosure radius per node) and optional
 `reference`. Lean computes the exact free residual and normal matrix. It
-checks the weighted diagonal-dominance margin on every free row, using the
-radii as row scaling. The maximum-ratio argument proves the field error is
-within the radii for every feasible stationary solution. The exact reference
+checks that each free row has a strictly positive radius and weighted
+diagonal-dominance margin, that the margin encloses its residual, and that
+its radius fits the field budget. The maximum-ratio argument bounds the
+error against every feasible stationary solution. Hard anchors must match
+exactly. The exact reference
 supplies existence and can be generated by the small-volume solver. A
 missing margin gives an inconclusive check. This is a sufficient condition
 and the current executable checker still evaluates the finite matrix in
@@ -250,36 +316,68 @@ For independently declared affine rows, use `--block-nodes N` with an
 `exact_minimum` request. The checker covers consecutive flat ZYX owners and
 indexes rows on disk. Each proof folds exterior values from the same frozen
 field into the local target. A `rows_file` object with `path` and `sha256`
-streams NDJSON observation rows and enables owner mode (64 nodes by default).
-Published ZIPs include the proof for every owner and the owner inventory.
-The Lean composition theorem applies when the restrictions preserve the
-global normal entry at every owned node. The index and restriction generator
-are trusted, as is the existing field decoder. This mode handles independent
-quadratic rows and exact stationarity. A block containing very many incident
-rows may still produce a large local proof.
+streams NDJSON observation rows. It enables owner mode, which defaults to
+64 nodes per owner. An `exact_minimum` request on more than 64 nodes also
+selects owner mode automatically when the rows are independent and no single
+`--proof` file is requested.
+Published ZIPs include one kernel-checked local proof per owner and a Python
+inventory of the owned ranges and proof hashes. The
+[composition theorem](WindingPilot/Owned.lean) gives global optimality under
+complete partition coverage, exact anchors and zero global normal entries at
+every free owned node. For an actual bundle, Python supplies the partition,
+incident rows and exterior values connecting those local proofs to the global
+objective. The current generator checks each local proof and relies on that
+translation for the global conclusion. A block with many incident rows may
+still produce a large local proof. A `grid` declaration expands its nodal
+operands into rows in memory before partitioning. Use a hash-bound
+`rows_file` for streaming predeclared independent rows.
 
 Datasets can pin a certificate plan by declaring its path and SHA-256 in
 `artifacts.certificate_plan`. The coherence runner then verifies its
-published fields without additional flags. The analogous standalone keys
-are `legacy_certificate_plan`, `whole_certificate_plan`,
-`sealed_certificate_plan` and `pilot_certificate_plan`. A configured plan
-must include every required result for that runner and a failure blocks its
-success return. Outputs from a dataset without a plan remain numerical
-candidates. Raw solver APIs and the external CLI continue to require an
-independent request when obtaining a certificate.
+published fields without additional flags. The analogous standalone keys are
+`legacy_certificate_plan`, `whole_certificate_plan`, `sealed_certificate_plan`
+and `pilot_certificate_plan`. A configured plan must include every required
+result for that runner. An explicit plan on the coherence runner overrides
+the configured plan and can cover selected paths.
+
+Each entry is keyed by a relative path within the numerical output directory
+and contains `spec`, `request`, `request_sha256` and optionally either
+`optimum` or `block_nodes`. Input paths resolve relative to the plan. For
+the dataset-configured coherence runner, successful ZIPs and
+`CERTIFICATION.json` go to a new sibling directory named
+`<output>.certificates`. An explicit plan must name a new directory outside the
+numerical outputs. A failed field check blocks a successful run and can leave
+the numerical output and its diagnostics on disk. The raw solver APIs and
+external CLI produce numerical candidates that can be checked separately.
 
 ## Installed verifier
 
-The wheel and source distribution include the Lean project and Python
-checker. Install the numerical core with pip and make Elan's `lake`
-available on PATH. The pinned toolchain is in `lean-toolchain`; Elan may
-need to download it on first use.
+Distributions built from [PR #37](https://github.com/LimeGS/winding-field/pull/37)
+or a later revision containing it include the Lean project and Python checker.
+The published [`v2.0.0b1` release](https://github.com/LimeGS/winding-field/releases/tag/v2.0.0b1)
+predates this feature. From a checkout that includes it, build both formats
+with `python -m build` (the `dev` extra provides `build`). In a fresh Python
+3.11 or 3.12 environment, install the resulting `.whl` or `.tar.gz` by path.
+
+To install directly from the GitHub merge commit in that environment, run:
+
+```sh
+python -m pip install "git+https://github.com/LimeGS/winding-field.git@d4185a1ed18fa47242e1d2af0a11dd45909983e2"
+```
+
+Make Elan's `lake` available on PATH. It may download Lean 4.19.0 on first
+use. Run this from a directory outside the checkout with your spec, field
+and request files:
 
 ```sh
 python -m field_certification problem.json field.npy --request request.json
 ```
 
-An installed verifier compiles its Lean sources in a writable temporary
-workspace. A runner using a configured certificate plan shares that build
-across all fields in the plan. The checkout workflow above can reuse a
-local Lake build.
+Exit 0 means the requested property passed. Read `certified` and the digests
+in the JSON receipt. To publish a ZIP add `--request-sha256` with the digest
+from the independently trusted request and `--publish result.zip`.
+
+Each installed invocation builds the shipped Lean sources in a writable
+temporary directory. A runner with a certificate plan shares one build across
+the fields in the plan. An editable checkout can reuse the local Lake build.
+Elan and Lean are needed when verifying fields or running the proofs.

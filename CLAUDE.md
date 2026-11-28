@@ -16,7 +16,10 @@
 ## Repository rules
 
 - CI runs `ruff format --check .`, `ruff check .` and `mypy`; keep them green.
-- Modules are flat `py-modules` listed in `pyproject.toml`; a new module is added there.
+- Public numerical modules are flat `py-modules` listed in `pyproject.toml`.
+  The wheel also carries Lean sources and checker scripts in the private
+  `winding_field_verification` package. The `proofs-and-bridges` job checks
+  the proofs and installed verifier.
 - The CLI (`LimeGS/winding-field-cli`) pins this repository by revision in
   `provenance/core.json`; public API changes need its verifier before the pin moves.
 - Do not merge pull requests unless the user asks explicitly.

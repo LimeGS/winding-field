@@ -197,6 +197,22 @@ theorem accepts_sound (p : Problem) (x : QField) (z : Witness) (budget : Budget)
     (Int.mul_pos (Int.ofNat_pos.mpr z.pos) (Int.ofNat_pos.mpr z.pos))
     (Energy.square_nonneg _) (Int.ofNat_zero_le budget.den) (upper_bound p x y z hx hy hz) h.2
 
+/-- Check the supplied finite problem against the independent shape of a dense ZYX field.
+The canonical flattened domain covers each voxel once. Observations and gauges are
+supplied by the mathematical specification, independently of the solving algorithm. -/
+def acceptsVolume (nz ny nx : Nat) (p : Problem) (x : QField) (z : Witness) (budget : Budget) : Bool :=
+  coversVolume nz ny nx p && accepts p x z budget
+
+theorem acceptsVolume_sound (nz ny nx : Nat) (p : Problem) (x : QField) (z : Witness) (budget : Budget)
+    (h : acceptsVolume nz ny nx p x z budget = true) :
+    0 < nz*ny*nx ∧ p.nodes = List.range (nz*ny*nx) ∧ Feasible p x ∧
+      ∀ y : QField, Feasible p y →
+        (budget.den : Int) * (((y.den : Int) * y.den) * objectiveNumerator p x -
+          ((x.den : Int) * x.den) * objectiveNumerator p y) ≤
+          (budget.num : Int) * (((x.den : Int) * x.den) * ((y.den : Int) * y.den)) := by
+  simp only [acceptsVolume, coversVolume, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  exact ⟨h.1.1, h.1.2, accepts_sound p x z budget h.2⟩
+
 end WindingPilot.DualBound
 
 #print axioms WindingPilot.DualBound.checkEquilibrium_iff

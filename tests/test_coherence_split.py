@@ -53,3 +53,19 @@ def test_frozen_split_rejects_af_hash_and_assignment_mutations():
     a["fibres"][0]["split"] = "reserved" if a["fibres"][0]["split"] == "train" else "train"
     with pytest.raises(ValueError):
         m.validate_fibre_split(a, "afv")
+
+
+def test_inherited_fit_is_only_claimed_for_matching_evidence(tmp_path):
+    import json
+
+    from evaluation_split import read_fibre_fit, write_fibre_fit
+
+    sidecar = tmp_path / "coarse.npy.json"
+    meta = dict(fibre_fit=write_fibre_fit(tmp_path / "fit.json", "afv", "one", [1, 3]))
+    sidecar.write_text(json.dumps(meta))
+    assert write_fibre_fit(tmp_path / "no.json", "afv", "two", [2], parents=[(meta, sidecar)]) is None
+    assert write_fibre_fit(tmp_path / "no.json", "afv", "one", [2], parents=[({}, sidecar)]) is None
+    assert not (tmp_path / "no.json").exists()
+    fit = write_fibre_fit(tmp_path / "pilot.json", "afv", "one", [2, 3], parents=[(meta, sidecar)])
+    _, audit, ids = read_fibre_fit(dict(fibre_fit=fit), tmp_path / "pilot.npy.json")
+    assert ids == {1, 2, 3} and len(audit["parent_metadata_sha256"]) == 1

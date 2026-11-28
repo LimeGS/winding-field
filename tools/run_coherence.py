@@ -23,8 +23,16 @@ import metrics as benchmark
 from anisotropic_reference import exterior_seeds, solve_arrival
 from coherence_pipeline import compile_fibres, compile_separation, match_trace
 from dataset_config import artifact_path as artifact
-from dataset_config import load_dataset, mode_constraints, native_to_world, observation_recipe, validate_afv
-from evaluation_split import build_fibre_split, validate_fibre_split
+from dataset_config import (
+    field_accuracy_options,
+    load_dataset,
+    mode_constraints,
+    native_to_world,
+    observation_recipe,
+    record_field_accuracy,
+    validate_afv,
+)
+from evaluation_split import build_fibre_split, validate_fibre_split, write_fibre_fit
 from field_constraints import QuadraticConstraints, solve_with_relations
 from field_topology import build_transversal_inventory, geometry_charts
 from paris_data import black_value, exterior_faces, load_paris_box, sample_source, save_field
@@ -100,6 +108,7 @@ def run_gradient_cases(
     parameters=None,
 ):
     parameters = parameters or {}
+    accuracy = field_accuracy_options(parameters, meta["step"])
     fibres = list(fibres) if chart_volume is not None else fibres
     pair, consensus, audit = compile_fibres(
         fibres,
@@ -150,8 +159,17 @@ def run_gradient_cases(
         audit["common_trace_matching"] = dict(pair=pair_norm, consensus=consensus_norm, nodal=nodal_norm)
     write(
         out / "constraint-audit.json",
-        dict(audit, normalization=normalization, pair_digest=pair.digest, consensus_digest=consensus.digest),
+        dict(
+            audit,
+            afv_sha256=meta.get("afv_sha256"),
+            split_assignment_sha256=meta.get("split_assignment_sha256"),
+            production=meta.get("production"),
+            normalization=normalization,
+            pair_digest=pair.digest,
+            consensus_digest=consensus.digest,
+        ),
     )
+    fit_audit_hash = sha256(out / "constraint-audit.json")
     pair.save(out / "pairs.npz")
     consensus.save(out / "consensus.npz")
     for name, c in (("pairs", pair), ("consensus", consensus)):
@@ -213,7 +231,9 @@ def run_gradient_cases(
             device=device,
             rtol=parameters.get("rtol", 1e-5 if robust is not None else 0.001),
             maxiter=parameters.get("maxiter", 4000),
+            **accuracy,
         )
+        record_field_accuracy(info, parameters, meta["step"])
         # Per-sample weights may be large: saved as arrays, not millions of JSON floats.
         factors = np.asarray(info.pop("robust_factors"), np.float32)
         np.save(out / (name + "-robust-factors.npy"), factors)
@@ -237,6 +257,13 @@ def run_gradient_cases(
                     meta,
                     backend="signed_gradient_coherence",
                     stage=name,
+                    fibre_fit=dict(
+                        audit="constraint-audit.json",
+                        sha256=fit_audit_hash,
+                        ids_key="pair_fibre_ids" if name in ("B1", "B2") else "fibre_ids",
+                    )
+                    if meta.get("afv_sha256") and chart_volume is None
+                    else None,
                     constraint_pairs=c.matrix.shape[0] if c is not None and name in ("B1", "B2") else None,
                     constraint_observations=c.matrix.shape[0] if c is not None else 0,
                     constraint_digest=c.digest if c is not None else None,
@@ -468,6 +495,7 @@ def global_run(dataset, out, device, production=False, stages=None):
         afv_sha256=afv_hash,
         split_manifest_sha256=sha256(out / "split.json") if split is not None else None,
         production=train is None,
+        split_assignment_sha256=split["manifest_sha256"] if split is not None else None,
     )
     fields, cases = run_gradient_cases(
         out,
@@ -481,10 +509,6 @@ def global_run(dataset, out, device, production=False, stages=None):
         parameters={**dataset.get("constraints", {}), **dataset.get("solver", {})},
     )
     scores = score_fields(dataset, out, fields)
-    if train is None:
-        for value in scores.values():
-            value["reserved"] = None
-            value["population_authority"] = "all fibres used; no held-out claim"
     return finish(
         out,
         dict(
@@ -521,6 +545,7 @@ def continuous_pilot_run(dataset, out, device):
         np.array(weights.shape),
         dataset["sheet_step"],
         voxel_um=dataset["voxel_um"],
+        exact_step="field_atol_turns" in dataset.get("solver", {}),
     )
     train = None if split is None else {r["fibre_id"] for r in split["fibres"] if r["split"] == "train"}
     pair, _, audit = compile_fibres(
@@ -555,6 +580,13 @@ def continuous_pilot_run(dataset, out, device):
     )
     results = out / "pilot"
     results.mkdir()
+    m["fibre_fit"] = write_fibre_fit(
+        results / "fit.json",
+        m["afv_sha256"],
+        split["manifest_sha256"] if split else None,
+        audit["pair_fibre_ids"],
+        parents=[(ref_meta, reference_metadata)],
+    )
     mono, assembled, _, receipt = run_pilot_arrays(
         target,
         weights,
@@ -571,23 +603,58 @@ def continuous_pilot_run(dataset, out, device):
         external_reference=reference_path,
         external_metadata=reference_metadata,
         constraints=pair,
+        field_atol_turns=dataset.get("solver", {}).get("field_atol_turns"),
     )
     scores = {}
     if assembled is not None:
-        scores = score_fields(dataset, results, ("assembled", "monolithic"))
+        names = (
+            ("assembled", "monolithic")
+            if receipt.get("global_converged", receipt.get("global_residual_converged"))
+            else ("monolithic",)
+        )
+        scores = score_fields(dataset, results, names)
     return finish(
         out,
         dict(
-            cases={"continuous_pilot": dict(converged=receipt["status"] == "PASS", status=receipt["status"])},
+            cases={
+                "continuous_pilot": dict(
+                    converged=receipt.get("global_residual_converged", False),
+                    status=receipt["status"],
+                    comparison_passed=receipt["status"] == "PASS",
+                    global_relative_residual=receipt["passes"][-1]["global_relative_residual"]
+                    if receipt["passes"]
+                    else None,
+                )
+            },
             scores=scores,
             scope="configured pilot, continuous rows and verified global reference",
         ),
     )
 
 
+def arrival_observations(dataset, origin, spacing, target, ct, step):
+    """Build the same physical domain and metric for both B5 entry points."""
+    norms = np.linalg.norm(target, axis=-1)
+    material = (
+        sample_source(dataset, "surface", origin, spacing, norms.shape, order=0)
+        > dataset["prediction"]["surface_threshold"]
+    )
+    black = ct == black_value(dataset)
+    contradictory = black & material
+    air = black & ~material
+    support = ((norms > 1e-6) & ~contradictory) | air
+    directors = np.divide(target, norms[..., None], out=np.zeros_like(target), where=norms[..., None] > 1e-6)
+    directors[(norms <= 1e-6) & air] = [1, 0, 0]  # Air has isotropic cost.
+    parallel = dataset.get("context", {}).get("air_sheets_per_mm", 0.1 / 45) * dataset["voxel_um"] / 1000 * step
+    perpendicular = np.where(air, parallel, np.maximum(norms, parallel))
+    return material, air, contradictory, support, directors, parallel, perpendicular
+
+
 def arrival_boundary_run(dataset, out, device=None):
     """Arrival on the declared grid using explicit fixed/CT evidence."""
     mode_constraints(dataset, set(), "arrival-boundary")
+    if "field_atol_turns" in dataset.get("solver", {}):
+        raise ValueError("field_atol_turns is unsupported for pure arrival-boundary; use context.arrival_tolerance")
     if "rtol" in dataset.get("solver", {}):
         raise ValueError("CG rtol is unsupported for arrival-boundary; use context.arrival_tolerance")
     if (device or dataset.get("solver", {}).get("device", "cpu")) != "cpu":
@@ -595,22 +662,9 @@ def arrival_boundary_run(dataset, out, device=None):
     out.mkdir(exist_ok=False)
     target, _weights, fixed, m = observations(dataset)
     g = np.asarray(target)
-    norm = np.linalg.norm(g, axis=-1)
     origin, h = np.array(m["origin_xyz"]), np.array(m["spacing_xyz"])
-    ct = sample_source(dataset, "ct", origin, h, norm.shape, order=0)
-    air = ct == black_value(dataset)
-    material = (
-        sample_source(dataset, "surface", origin, h, norm.shape, order=0) > dataset["prediction"]["surface_threshold"]
-    )
-    contradictory = air & material
-    valid = ((norm > 1e-6) & ~contradictory) | (air & ~material)
-    air &= ~material
-    n = np.divide(g, norm[..., None], out=np.zeros_like(g), where=norm[..., None] > 1e-6)
-    # Missing material directors remain unsupported; in observed air, isotropic cost makes direction immaterial.
-    n[(norm <= 1e-6) & air] = [1, 0, 0]
-    cp = dataset.get("context", {}).get("air_sheets_per_mm", 0.1 / 45) * dataset["voxel_um"] / 1000 * m["step"]
-    cn = np.maximum(norm, cp)
-    cn[air & ~material] = cp
+    ct = sample_source(dataset, "ct", origin, h, g.shape[:3], order=0)
+    material, air, contradictory, valid, n, cp, cn = arrival_observations(dataset, origin, h, g, ct, m["step"])
     verified = np.isfinite(fixed)
     boundary = np.zeros(verified.shape, bool)
     for axis, side in exterior_faces(dataset):
@@ -671,12 +725,22 @@ def local_run(dataset, out, device):
     if path is None:
         raise ValueError("local mode requires artifacts.reference_field")
     reference_metadata = artifact(dataset, "reference_metadata") or Path(str(path) + ".json")
+    certified = "field_atol_turns" in dataset.get("solver", {})
     source, reference_meta, reference_identity = load_external_reference(
-        path, reference_metadata, m["frame"], lo, h, np.array(weights.shape), m["step"], voxel_um=dataset["voxel_um"]
+        path,
+        reference_metadata,
+        m["frame"],
+        lo,
+        h,
+        np.array(weights.shape),
+        m["step"],
+        voxel_um=dataset["voxel_um"],
+        exact_step=certified,
     )
-    reference = sample_reference(source, reference_meta, lo, h, weights.shape)
+    reference_dtype = np.float64 if certified else np.float32
+    reference = sample_reference(source, reference_meta, lo, h, weights.shape, dtype=reference_dtype)
     write(out / "reference.json", reference_identity)
-    fixed = np.full(weights.shape, np.nan, np.float32)
+    fixed = np.full(weights.shape, np.nan, reference_dtype)
     for axis in range(3):
         for side in (0, -1):
             ix = [slice(None)] * 3
@@ -714,11 +778,9 @@ def local_run(dataset, out, device):
     )
     # Bound metric-ray storage without changing the configured physical grid.
     crop = (slice(0, dataset.get("context", {}).get("arrival_max_nodes_per_axis", 32)),) * 3
-    n = directors[crop]
-    material = p[crop] > 0.5
-    air = ct[crop] == black_value(dataset)
-    # Material predictions in black CT are contradictions, not zero-distance seeds.
-    air &= ~material
+    material, air, contradictory, valid, n, cp, costs = arrival_observations(
+        dataset, lo, h, target[crop], ct[crop], m["step"]
+    )
     verified = np.zeros_like(air)
     for axis, side in exterior_faces(dataset):
         if side == -1 and air.shape[axis] != weights.shape[axis]:
@@ -729,12 +791,13 @@ def local_run(dataset, out, device):
     verified &= np.isfinite(fixed[crop])
     seeds = exterior_seeds(material, air, verified_exterior=verified)
     if not seeds.any():
-        cases["B5"] = dict(converged=False, status="UNAVAILABLE_NO_OBSERVED_EXTERIOR", known_nodes=0)
+        cases["B5"] = dict(
+            converged=False,
+            status="UNAVAILABLE_NO_OBSERVED_EXTERIOR",
+            known_nodes=0,
+            contradictory_material_black_ct_nodes=int(contradictory.sum()),
+        )
     else:
-        valid = (norms[crop] > 1e-6) | air
-        costs = np.maximum(norms[crop], 1e-4)
-        cp = dataset.get("context", {}).get("air_sheets_per_mm", 0.1 / 45) * dataset["voxel_um"] / 1000 * m["step"]
-        costs[air] = cp
         arrival, info = solve_arrival(
             n,
             h,
@@ -745,6 +808,9 @@ def local_run(dataset, out, device):
             maxiter=dataset.get("solver", {}).get("maxiter", 500),
             tolerance=dataset.get("context", {}).get("arrival_tolerance", 1e-4),
         )
+        if "field_atol_turns" in dataset.get("solver", {}):
+            info["convergence_criterion"] = "arrival_residual"
+        info["contradictory_material_black_ct_nodes"] = int(contradictory.sum())
         np.save(out / "B5.npy", arrival)
         np.save(out / "B5-seeds.npy", seeds)
         np.save(out / "B5-support.npy", np.isfinite(arrival))

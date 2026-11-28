@@ -9,6 +9,43 @@ import pytest
 import common
 
 
+@pytest.mark.parametrize("damage", [None, "gap", "endpoint", "count"])
+def test_counted_afv_validates_complete_blocks_even_for_partial_box(tmp_path, damage):
+    import json
+
+    f = tmp_path / "input.afv"
+    points = np.array([[0, 0, 0], [1, 0, 0], [5, 0, 0], [1, 1, 0], [0, 1, 0]], dtype="<f8")
+    with sqlite3.connect(f) as db:
+        db.executescript("""
+          CREATE TABLE fibers(id INTEGER, annotation TEXT, point_count INTEGER);
+          CREATE TABLE blocks(id INTEGER, fiber_id INTEGER, first_segment INTEGER, points BLOB);
+          CREATE TABLE block_bounds(id INTEGER, min_x REAL, max_x REAL, min_y REAL, max_y REAL, min_z REAL, max_z REAL);
+        """)
+        db.execute("INSERT INTO fibers VALUES (1,?,?)", (json.dumps({}), len(points) + int(damage == "count")))
+        for i, (first, chunk) in enumerate([(0, points[:3]), (2, points[2:])]):
+            if i and damage == "endpoint":
+                chunk = chunk.copy()
+                chunk[0, 0] += 1
+            db.execute("INSERT INTO blocks VALUES (?,1,?,?)", (i, first + (i and damage == "gap"), chunk.tobytes()))
+            db.execute(
+                "INSERT INTO block_bounds VALUES (?,?,?,?,?,?,?)",
+                (i, *np.stack([chunk.min(0), chunk.max(0)], axis=1).ravel()),
+            )
+    # This box touches only the second block. Decode the entire selected fibre before clipping.
+    box = dict(x0=0, x1=2, y0=1, y1=2, z0=0, z1=1)
+    if damage:
+        with pytest.raises(ValueError, match="AFV"):
+            common.load_fibers(f, box)
+        with pytest.raises(ValueError, match="AFV"):
+            list(common.iter_fibre_records(f))
+    else:
+        np.testing.assert_array_equal(list(common.iter_fibre_records(f))[0]["points_xyz"], points)
+        clipped = common.load_fibers(f, dict(box, y0=0))
+        assert [fid for fid, _ in clipped] == [1, 1]
+        np.testing.assert_array_equal(clipped[0][1], points[:2])
+        np.testing.assert_array_equal(clipped[1][1], points[-2:])
+
+
 def test_fibre_reader_requires_explicit_path_even_when_data_environment_exists(tmp_path, monkeypatch):
     monkeypatch.setenv("WREV_DATA", str(tmp_path))
     with pytest.raises(ValueError, match="explicit"):

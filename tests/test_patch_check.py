@@ -116,3 +116,14 @@ def test_patch_loader_preserves_xyz_and_rejects_incomplete_grids(tmp_path, probl
     else:
         with pytest.raises(FileNotFoundError if problem == "missing_channel" else ValueError):
             load_patch(tmp_path)
+
+
+def test_integer_inputs_preserve_subvoxel_interpolation_and_patch_drift():
+    from patch_check import evaluate_patch
+
+    field = np.broadcast_to(np.arange(4, dtype=np.int16), (4, 4, 4))
+    xyz = np.array([[[1.05, 1, 1], [1.45, 1, 1]], [[1.05, 2, 1], [1.45, 2, 1]]])
+    for dtype in (np.int16, np.float32):
+        scored, _ = evaluate_patch(field.astype(dtype), xyz, [0] * 3, [1] * 3, 1, margin=0)
+        assert scored["covered_points"] == 4
+        assert scored["abs_p95_sheets"] == pytest.approx(0.2)

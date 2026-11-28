@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from dataset_config import artifact_path, load_dataset, mode_constraints, positive
+from evaluation_split import write_fibre_fit
 from paris_data import load_paris_box, sample_source, save_field
 from patch_check import sha256
 
@@ -197,11 +198,20 @@ def main(argv=None):
     parser.add_argument("--config", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--prediction-only", action="store_true")
+    parser.add_argument("--legacy-initializer", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--spacing", type=float, nargs=3, help="explicit XYZ working-spacing override")
     parser.add_argument("--audit-dir", type=Path)
     args = parser.parse_args(argv)
     config = run_config(args.config)
     dataset = config["dataset"]
+    if args.legacy_initializer and not args.prediction_only:
+        parser.error("--legacy-initializer requires --prediction-only")
+    if "field_atol_turns" in dataset.get("solver", {}):
+        if not args.legacy_initializer:
+            raise ValueError("field_atol_turns is unsupported by the standalone legacy index-space solver")
+        config["field_accuracy_scope"] = (
+            "legacy initializer and comparison; field bound applies to the separate candidate"
+        )
     grid = dataset["grid"]
     h = np.array(args.spacing if args.spacing is not None else grid["spacing_xyz"], float)
     if h.shape != (3,) or not np.isfinite(h).all() or (h <= 0).any():
@@ -288,6 +298,12 @@ def main(argv=None):
             source_sha256=sha256(__file__),
             collection_ids=[str(key) for key, _ in members],
             human_patches_used_as_constraints=False,
+        )
+        meta["fibre_fit"] = write_fibre_fit(
+            Path(str(path) + ".fit.json"),
+            meta["afv_sha256"],
+            meta["split_assignment_sha256"],
+            meta["constraint_fibre_ids"],
         )
         metadata = save_field(path, field, meta, info, dataset["sheet_step"])
         if audit:

@@ -41,7 +41,7 @@ def _xyz(value):
     return np.full(3, np.nan)
 
 
-def load_pair_records(path, zlo=None, zhi=None, *, min_dw=1, max_dw=None, context_margin=200):
+def load_pair_records(path, zlo=None, zhi=None, *, min_dw=1, max_dw=None, context_margin=200, expected_frame=None):
     """Return (records, collection XYZ arrays, exclusions) from relative_windings.
 
     Optional explicit Z bounds are half-open; context_margin is in source world
@@ -65,6 +65,8 @@ def load_pair_records(path, zlo=None, zhi=None, *, min_dw=1, max_dw=None, contex
         raise ValueError("invalid winding range or context margin")
     data = json.loads(Path(path).read_text())
     declared_frame = validate_frame(data["frame"]) if "frame" in data else None
+    if expected_frame is not None and declared_frame is not None and declared_frame != expected_frame:
+        raise ValueError("pair manifest frame differs")
     records, colls, exclusions = [], {}, []
     for cid, collection in sorted(data["collections"].items()):
         points = []
@@ -121,7 +123,38 @@ def load_pair_records(path, zlo=None, zhi=None, *, min_dw=1, max_dw=None, contex
     return records, colls, exclusions
 
 
-def score_pairs(field, metadata, records, margin=0):
+def load_support(metadata, path, shape, *, expected_file_sha256=None):
+    """Verify every declared file/array digest before using a candidate support mask."""
+    expected_file = [v for v in (expected_file_sha256, metadata.get("support_sha256")) if v is not None]
+    expected_array = metadata.get("support_array_sha256")
+    if path is None:
+        if metadata.get("support") is not None or expected_file or expected_array is not None:
+            raise ValueError("candidate requires an explicit support mask")
+        return None
+    support = np.load(path, mmap_mode="r", allow_pickle=False)
+    if support.shape != tuple(shape) or support.dtype != np.bool_:
+        raise ValueError("support must be a matching boolean array")
+    if not expected_file and expected_array is None:
+        raise ValueError("support needs a declared hash in metadata or --support-sha256")
+    if expected_file and set(expected_file) != {sha256(path)}:
+        raise ValueError("candidate support file hash mismatch")
+    if expected_array is not None and hashlib.sha256(np.ascontiguousarray(support)).hexdigest() != expected_array:
+        raise ValueError("candidate support array hash mismatch")
+    return support
+
+
+def support_path(metadata, sidecar, explicit=None):
+    if explicit is not None:
+        return explicit
+    declared = metadata.get("support")
+    if declared is None:
+        return None
+    if not isinstance(declared, str) or not declared:
+        raise ValueError("support must name a mask file")
+    return Path(sidecar).parent / declared
+
+
+def score_pairs(field, metadata, records, margin=0, *, support=None):
     """Return JSON-safe rows and summaries; unavailable exact/errors remain None.
 
     Calibration/metadata errors abort the evaluation. Per-pair missing labels,
@@ -141,11 +174,12 @@ def score_pairs(field, metadata, records, margin=0):
         raise ValueError("field shape/dtype does not match shape_zyx")
     if _number(margin) is None or margin < 0:
         raise ValueError("margin must be finite and nonnegative")
-    # Integer ndimage inputs otherwise round interpolated values to integers.
-    if field.dtype.kind in "iu":
-        field = field.astype(float)
+    if support is None and any(
+        metadata.get(key) is not None for key in ("support", "support_sha256", "support_array_sha256")
+    ):
+        raise ValueError("candidate requires an explicit support mask")
     origin, spacing = _xyz(metadata.get("origin_xyz")), _xyz(metadata.get("spacing_xyz"))
-    sample_field(field, np.empty((0, 3)), origin, spacing, margin)
+    sample_field(field, np.empty((0, 3)), origin, spacing, margin, support=support)
     rows, seen = [], set()
     for record in records:
         if any(not isinstance(record.get(key), str) or not record[key] for key in IDENTITY):
@@ -156,7 +190,7 @@ def score_pairs(field, metadata, records, margin=0):
         if record.get("frame", frame) != frame:
             raise ValueError("pair/field frames differ")
         xyz = np.array([_xyz(record.get("a_xyz")), _xyz(record.get("b_xyz"))])
-        values = sample_field(field, xyz, origin, spacing, margin)
+        values = sample_field(field, xyz, origin, spacing, margin, support=support)
         coverage = {}
         for i, endpoint in enumerate(("a", "b")):
             grid = (xyz[i] - origin) / spacing
@@ -190,6 +224,9 @@ def score_pairs(field, metadata, records, margin=0):
             prediction_rounded=None,
             error_integer=None,
             error_continuous=None,
+            signed_prediction=None,
+            signed_exact=None,
+            ordering_correct=None,
             exact=None,
             rounding_margin=None,
         )
@@ -202,13 +239,17 @@ def score_pairs(field, metadata, records, margin=0):
         ):
             row["status"] = "invalid_annotation"
         elif row["covered"]:
-            continuous = abs(float(values[1]) - float(values[0])) / step
+            signed = (float(values[1]) - float(values[0])) / step
+            continuous = abs(signed)
             if not math.isfinite(continuous):
                 row["status"] = "nonfinite_prediction"
             else:
                 predicted = round(continuous)
                 row.update(
                     prediction_continuous=continuous,
+                    signed_prediction=signed,
+                    signed_exact=round(signed) == wb - wa,
+                    ordering_correct=bool(np.sign(signed) == np.sign(wb - wa)) if wa != wb else None,
                     prediction_rounded=predicted,
                     error_integer=predicted - dw,
                     error_continuous=continuous - dw,
@@ -252,6 +293,10 @@ def summarize_rows(rows):
             "scored": len(scored),
             "correct": correct,
             "incorrect": len(scored) - correct,
+            "signed_exact": sum(r.get("signed_exact") is True for r in scored),
+            "signed_scored": sum(r.get("signed_exact") is not None for r in scored),
+            "ordering_correct": sum(r.get("ordering_correct") is True for r in scored),
+            "ordering_scored": sum(r.get("ordering_correct") is not None for r in scored),
             "unavailable": len(items) - len(scored),
             "micro_accuracy_all_eligible": correct / len(items) if items else None,
             "micro_accuracy_scored": correct / len(scored) if scored else None,
@@ -274,6 +319,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--field", type=Path, required=True)
     parser.add_argument("--metadata", type=Path, required=True)
+    parser.add_argument("--support", type=Path, help="explicit candidate support mask")
+    parser.add_argument("--support-sha256", help="expected support file SHA-256")
     parser.add_argument("--metadata-sha256", help="expected SHA-256 of the metadata file")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--relwind", type=Path)
@@ -301,7 +348,7 @@ def main(argv=None):
         raise ValueError("field SHA-256 differs from metadata")
     if args.relwind:
         records, _, exclusions = load_pair_records(
-            args.relwind, args.zlo, args.zhi, min_dw=args.min_dw, max_dw=args.max_dw
+            args.relwind, args.zlo, args.zhi, min_dw=args.min_dw, max_dw=args.max_dw, expected_frame=meta["frame"]
         )
     else:
         data = json.loads(args.pairs_json.read_text())
@@ -312,7 +359,10 @@ def main(argv=None):
         else:
             records = data
         exclusions = []
-    rows, summary = score_pairs(np.load(args.field, mmap_mode="r", allow_pickle=False), meta, records, args.margin)
+    field = np.load(args.field, mmap_mode="r", allow_pickle=False)
+    mask_path = support_path(meta, args.metadata, args.support)
+    mask = load_support(meta, mask_path, field.shape, expected_file_sha256=args.support_sha256)
+    rows, summary = score_pairs(field, meta, records, args.margin, support=mask)
     receipt = {
         "schema_version": 1,
         "frame": meta["frame"],
@@ -320,6 +370,7 @@ def main(argv=None):
         "field_sha256": field_hash,
         "metadata": meta,
         "metadata_sha256": metadata_hash,
+        "support_sha256": sha256(mask_path) if mask_path is not None else None,
         "pairs_source": str(args.relwind or args.pairs_json),
         "pairs_source_sha256": sha256(args.relwind or args.pairs_json),
         "evaluator_sha256": sha256(__file__),

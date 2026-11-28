@@ -7,15 +7,21 @@ Interior air is never an exterior anchor (inter-layer air can be connected).
 
 import argparse
 import hashlib
-import itertools
 import json
-import sqlite3
 from pathlib import Path
 
 import numpy as np
 
-from common import arclength
-from dataset_config import artifact_path, load_dataset, mode_constraints, native_to_world, validate_afv
+from common import arclength, iter_fibre_records
+from dataset_config import (
+    artifact_path,
+    field_accuracy_options,
+    load_dataset,
+    mode_constraints,
+    native_to_world,
+    record_field_accuracy,
+    validate_afv,
+)
 from field_solver import solve_field
 from paris_data import black_value, exterior_faces, load_paris_box, sample_source, save_field
 from patch_check import sha256
@@ -32,6 +38,65 @@ def pin_outer_face(fixed, values, axis, side, background=0):
     sl = [slice(None)] * 3
     sl[axis] = slice(side, side + 1)
     fixed[tuple(sl)] = np.where(values == background, 0, np.nan)
+
+
+def _sample_nodal_pairs(runs, fid):
+    """Sample the same ranks in the lexicographic union without storing every pair."""
+    spans = []
+    for flat, arclengths in runs:
+        if arclengths[-1] - arclengths[0] < 0.3:
+            continue
+        nodes, inverse = np.unique(flat, return_inverse=True)
+        first = np.full(len(nodes), np.inf)
+        last = np.full(len(nodes), -np.inf)
+        np.minimum.at(first, inverse, arclengths)
+        np.maximum.at(last, inverse, arclengths)
+        spans.append((nodes, first, last))
+    if not spans:
+        return np.empty((0, 2), dtype=np.int64)
+    keys = spans[0][0] if len(spans) == 1 else np.unique(np.concatenate([nodes for nodes, _, _ in spans]))
+
+    def partners(node):
+        hits = []
+        for nodes, first, last in spans:
+            i = int(np.searchsorted(nodes, node))
+            if i < len(nodes) and nodes[i] == node:
+                right = slice(i + 1, None)
+                # Either temporal ordering is allowed; candidates belong to the same in-bounds run.
+                use = (last[i] - first[right] >= 0.3) | (last[right] - first[i] >= 0.3)
+                hits.append(nodes[right][use])
+        return hits[0] if len(hits) == 1 else np.unique(np.concatenate(hits))
+
+    if len(spans) == 1:
+        # Start with all larger nodes, then subtract near-time pairs. Only nodes whose
+        # first occurrence is in this narrow time window can fail BOTH span predicates.
+        nodes, first, last = spans[0]
+        order = np.argsort(first)
+        sorted_first = first[order]
+        lower = np.searchsorted(sorted_first, np.nextafter(last - 0.3, -np.inf))
+        upper = np.searchsorted(sorted_first, np.nextafter(first + 0.3, np.inf), side="right")
+        counts = np.arange(len(nodes) - 1, -1, -1, dtype=np.int64)
+        for i in np.flatnonzero(lower < upper):
+            candidates = order[lower[i] : upper[i]]
+            excluded = (candidates > i) & (last[i] - first[candidates] < 0.3) & (last[candidates] - first[i] < 0.3)
+            counts[i] -= np.count_nonzero(excluded)
+    else:
+        # A fibre may revisit the same node after leaving the box; only union within
+        # a single row is needed to preserve deduplication across all in-bounds runs.
+        counts = np.fromiter((len(partners(node)) for node in keys), dtype=np.int64, count=len(keys))
+    cumulative = np.cumsum(counts)
+    population = int(cumulative[-1])
+    ranks = (
+        np.arange(population)
+        if population <= 8
+        else np.sort(np.random.default_rng(int(fid)).choice(population, 8, replace=False))
+    )
+    result = np.empty((len(ranks), 2), dtype=np.int64)
+    for k, rank in enumerate(ranks):
+        i = int(np.searchsorted(cumulative, rank, side="right"))
+        offset = rank - (cumulative[i - 1] if i else 0)
+        result[k] = keys[i], partners(keys[i])[offset]
+    return result
 
 
 def global_fibre_constraints(
@@ -75,60 +140,54 @@ def global_fibre_constraints(
         shape_zyx=shape.tolist(),
     )
     arrays = []
-    db = sqlite3.connect(f"file:{Path(afv_path).resolve()}?mode=ro", uri=True)
-    try:
-        query = """SELECT f.id,f.annotation,b.points FROM fibers f JOIN blocks b
-                 ON f.id=b.fiber_id ORDER BY f.id,b.first_segment"""
-        for fid, group in itertools.groupby(db.execute(query), key=lambda r: r[0]):
-            chunks = []
-            for _, annotation, blob in group:
-                chunks.append(np.frombuffer(blob, dtype="<f8").reshape(-1, 3))
-            audit["fibres_seen"] += 1
-            annotation = json.loads(annotation)
-            collection = annotation.get("sourceCollectionUUID")
-            lineage = {(str(collection), str(v)) for v in annotation.get("sourceFiberIDs", [])} if collection else set()
-            if fid in excluded_ids or lineage & excluded_lineage:
-                audit["excluded_fibres"] += 1
-                continue
-            points = np.concatenate(chunks)
-            if len(points) < 2 or not np.isfinite(points).all():
-                audit["invalid_fibres"] += 1
-                continue
-            points = native_to_world(points, transform)
-            inside = ((points >= origin) & (points <= last)).all(1)
-            borders = np.diff(np.r_[False, inside, False].astype(np.int8))
-            candidates = []
-            for a, b in zip(np.flatnonzero(borders == 1), np.flatnonzero(borders == -1)):
-                run = points[a:b]
-                if len(run) < 2:
-                    continue
-                s = arclength(run, voxel_mm)
+    for record in iter_fibre_records(afv_path):
+        fid = record["fibre_id"]
+        annotation = record["annotation"]
+        audit["fibres_seen"] += 1
+        collection = annotation.get("sourceCollectionUUID")
+        lineage = {(str(collection), str(v)) for v in annotation.get("sourceFiberIDs", [])} if collection else set()
+        if fid in excluded_ids or lineage & excluded_lineage:
+            audit["excluded_fibres"] += 1
+            continue
+        points = record["points_xyz"]
+        if len(points) < 2 or not np.isfinite(points).all():
+            audit["invalid_fibres"] += 1
+            continue
+        points = native_to_world(points, transform)
+        inside = ((points >= origin) & (points <= last)).all(1)
+        borders = np.diff(np.r_[False, inside, False].astype(np.int8))
+        runs = []
+        for a, b in zip(np.flatnonzero(borders == 1), np.flatnonzero(borders == -1)):
+            run = points[a:b]
+            if len(run) >= 2:
                 nodes = np.rint((run - origin) / h).astype(int)[:, ::-1]
-                assert (nodes >= 0).all() and (nodes < shape).all()
                 flat = np.ravel_multi_index(nodes.T, shape)
-                i, j = np.triu_indices(len(run), 1)
-                use = ((s[j] - s[i]) >= 0.3) & (flat[i] != flat[j])
-                if use.any():
-                    candidates.append(np.sort(np.column_stack([flat[i[use]], flat[j[use]]]), axis=1))
-            if not candidates:
-                audit["no_eligible_nodal_pair"] += 1
-                continue
-            pairs = np.unique(np.concatenate(candidates), axis=0)
-            if len(pairs) > 8:
-                select = np.random.default_rng(int(fid)).choice(len(pairs), 8, replace=False)
-                pairs = pairs[np.sort(select)]
-            arrays.append(pairs)
-            audit["used_fibre_ids"].append(int(fid))
-    finally:
-        db.close()
+                runs.append((flat, arclength(run, voxel_mm)))
+        pairs = _sample_nodal_pairs(runs, fid)
+        if not len(pairs):
+            audit["no_eligible_nodal_pair"] += 1
+            continue
+        arrays.append(pairs)
+        audit["used_fibre_ids"].append(int(fid))
     result = np.concatenate(arrays).astype(np.int64) if arrays else np.empty((0, 2), np.int64)
     audit.update(constraint_pairs=len(result), pairs_array_sha256=hashlib.sha256(result.tobytes()).hexdigest())
     return result, audit
 
 
-def solve_global_reference(target, weights, spacing, pairs, fixed, device, lam=3.0, rtol=0.001, maxiter=4000):
+def solve_global_reference(
+    target, weights, spacing, pairs, fixed, device, lam=3.0, rtol=0.001, maxiter=4000, *, field_atol=None
+):
     return solve_field(
-        target, weights, spacing, pairs=pairs, lam=lam, fixed=fixed, device=device, rtol=rtol, maxiter=maxiter
+        target,
+        weights,
+        spacing,
+        pairs=pairs,
+        lam=lam,
+        fixed=fixed,
+        device=device,
+        rtol=rtol,
+        maxiter=maxiter,
+        **({"field_atol": field_atol} if field_atol is not None else {}),
     )
 
 
@@ -272,6 +331,7 @@ def main():
         exclusion_manifest_sha256=sha256(a.exclude_fibres) if a.exclude_fibres else None,
         split_manifest_sha256=sha256(a.split_manifest) if a.split_manifest else None,
         production=a.production,
+        split_assignment_sha256=split["manifest_sha256"] if a.split_manifest else None,
         selector_source_sha256=sha256(__file__),
         lambda_value=a.fibre_weight,
     )
@@ -282,6 +342,10 @@ def main():
         afv_sha256=audit["afv_sha256"],
         constraint_pairs=len(pairs),
         fibre_constraints_sha256=sha256(a.output / "fibre_constraints.json"),
+        production=a.production or a.split_manifest is None,
+        fibre_fit=dict(
+            audit="fibre_constraints.json", sha256=sha256(a.output / "fibre_constraints.json"), ids_key="used_fibre_ids"
+        ),
     )
     config = dict(
         scope="whole_scan_coarse_reference_hypothesis",
@@ -318,10 +382,10 @@ def main():
             lam=a.fibre_weight,
             rtol=solver_options.get("rtol", 0.001),
             maxiter=solver_options.get("maxiter", 4000),
+            **field_accuracy_options(solver_options, step),
         )
     else:
         from coherence_pipeline import compile_fibres, match_trace
-        from common import iter_fibre_records
         from field_constraints import solve_with_relations
 
         omitted = set(excluded["fibre_ids"])
@@ -360,6 +424,8 @@ def main():
         active.save(a.output / "continuous_constraints.npz")
         compiled.update(
             mode=a.constraint_mode,
+            afv_sha256=audit["afv_sha256"],
+            split_assignment_sha256=audit["split_assignment_sha256"],
             constraint_digest=active.digest,
             split_manifest_sha256=sha256(a.split_manifest) if a.split_manifest else None,
             production=a.production,
@@ -368,7 +434,13 @@ def main():
         config["continuous_constraints"] = compiled
         (a.output / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         meta.update(
-            constraint_mode=a.constraint_mode, continuous_audit_sha256=sha256(a.output / "continuous-audit.json")
+            constraint_mode=a.constraint_mode,
+            continuous_audit_sha256=sha256(a.output / "continuous-audit.json"),
+            fibre_fit=dict(
+                audit="continuous-audit.json",
+                sha256=sha256(a.output / "continuous-audit.json"),
+                ids_key="pair_fibre_ids" if a.constraint_mode == "trilinear_pairs" else "fibre_ids",
+            ),
         )
         field, info = solve_with_relations(
             target,
@@ -380,8 +452,10 @@ def main():
             device=a.device,
             rtol=solver_options.get("rtol", 0.001),
             maxiter=solver_options.get("maxiter", 4000),
+            **field_accuracy_options(solver_options, step),
         )
         np.save(a.output / "robust_factors.npy", np.array(info.pop("robust_factors"), np.float32))
+    record_field_accuracy(info, solver_options, step)
     (a.output / "solver.json").write_text(json.dumps(info, indent=2))
     save_field(a.output / "coarse.npy", field, {**meta, "whole_reference": config}, info, step)
     np.save(a.output / "outer_anchor_mask.npy", np.isfinite(fixed))

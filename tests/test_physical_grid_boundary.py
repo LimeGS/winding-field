@@ -4,6 +4,47 @@ import pytest
 from physical_grid import point_stencils
 
 
+def test_translated_native_nodes_require_only_their_own_support():
+    from coherence_pipeline import compile_fibres
+
+    origin = np.array([52375.68, 34888.32, 12985.92])
+    h = np.full(3, 8.64)
+    shape = (32, 32, 32)
+    support = np.ones(shape, bool)
+    support[:, :, 30] = False
+    for offset in (origin, np.zeros(3)):
+        fibres = [
+            dict(fibre_id=i, points_xyz=offset + h * np.array([[x, 2, 2], [x, 6, 2]]))
+            for i, x in [(1, 31), (2, 25), (3, 30)]
+        ]
+        _, _, audit = compile_fibres(fibres, offset, h, shape, voxel_mm=0.1, pitch_mm=0.2, support=support)
+        assert audit["fibre_ids"] == [1, 2]
+        assert audit["unsupported_input_points"] == 2 and audit["unusable_fibres"] == 1
+        point = offset + h * np.array([31, 6, 2])
+        just_inside = point.copy()
+        just_inside[0] = np.nextafter(point[0], -np.inf)
+        nodes, coefficients, valid = point_stencils([point, just_inside], offset, h, shape, support)
+        assert valid.tolist() == [True, False]
+        assert np.count_nonzero(coefficients[0]) == 1
+        assert nodes[0, coefficients[0] > 0].item() == np.ravel_multi_index((2, 6, 31), shape)
+
+
+def test_volume_sampling_agrees_at_physical_final_node_and_rejects_next_float_outside():
+    from physical_grid import sample_volume
+
+    origin = np.array([52375.68, 34888.32, 12985.92])
+    h = np.full(3, 8.64)
+    field = np.zeros((32, 32, 32), np.float32)
+    field[-1, -1, -1] = 123.125
+    end = origin + h * 31
+    np.testing.assert_array_equal(sample_volume(field, end, h, (1, 1, 1), h, origin), [[[123.125]]])
+    for axis in range(3):
+        p = end.copy()
+        p[axis] = np.nextafter(p[axis], np.inf)
+        with pytest.raises(ValueError, match="outside"):
+            sample_volume(field, p, h, (1, 1, 1), h, origin)
+
+
 @pytest.mark.parametrize(
     "origin,point,axis,last",
     [

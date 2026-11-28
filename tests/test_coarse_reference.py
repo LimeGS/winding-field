@@ -30,6 +30,21 @@ def pilot_command(inputs, output):
     ]
 
 
+def test_pilot_cli_field_budget_overrides_dataset(paris_inputs):
+    from coarse_reference import main
+
+    data = dict(paris_inputs.raw_config, solver={"field_atol_turns": 2})
+    paris_inputs.config.write_text(json.dumps(data))
+    output = paris_inputs.root / "field-accuracy-cli"
+    code = main([*pilot_command(paris_inputs, output), "--field-atol-turns", "0.5"])
+    receipt = json.loads((output / "receipt.json").read_text())
+    assert receipt["configuration"]["field_atol_turns"] == 0.5
+    assert receipt["status"] in ("PASS", "FAIL") and code == (0 if receipt["status"] == "PASS" else 2)
+    solver = json.loads((output / "assembled.npy.json").read_text())["solver"]
+    assert solver["field_atol_turns"] == 0.5
+    assert solver["field_atol"] == 0.5 * data["sheet_step"]
+
+
 def test_non_cubic_affine_pilot_preserves_physical_endpoints_and_zero_gauge():
     from coarse_reference import run_pilot_arrays
 

@@ -376,7 +376,8 @@ def test_single_core_needs_no_halo(tmp_path):
     np.testing.assert_allclose(field, np.broadcast_to(np.arange(6) * 0.25, field.shape), atol=2e-7)
 
 
-def test_callable_constraints_allow_block_selected_geometry(tmp_path):
+@pytest.mark.parametrize("declare_gauge", [False, True])
+def test_callable_constraints_allow_block_selected_geometry(tmp_path, declare_gauge):
     options = case(tmp_path)
     compiled, calls = options["constraints"], []
 
@@ -384,20 +385,34 @@ def test_callable_constraints_allow_block_selected_geometry(tmp_path):
         calls.append((tuple(lo), tuple(hi)))
         return compiled.restrict(lo, hi, read_nodes)
 
+    if declare_gauge:
+        selected.anchors_constant = compiled.anchors_constant
     options["constraints"] = selected
     options["identity"]["constraint_provider"] = {"geometry": compiled.digest, "recipe": "selected complete groups"}
     result = runner()(tmp_path / "run", **options)
+    if not declare_gauge:
+        assert calls.pop(0) == ((0, 0, 0), options["shape"])
     assert result["status"] == "SWEEP_BUDGET_REACHED" and len(calls) == 4
     field = state(tmp_path / "run")[1]
     np.testing.assert_allclose(field, np.broadcast_to(np.arange(6) * 0.25, field.shape), atol=2e-7)
 
 
-def test_callable_constraints_reject_invalid_local_rows_before_commit(tmp_path):
+@pytest.mark.parametrize("declare_gauge", [False, True])
+def test_callable_constraints_reject_invalid_local_rows_before_commit(tmp_path, declare_gauge):
     options = case(tmp_path)
-    options["constraints"] = lambda lo, hi, read_nodes: np.zeros((2, 2))
+
+    def invalid(lo, hi, read_nodes):
+        return np.zeros((2, 2))
+
+    if declare_gauge:
+        invalid.anchors_constant = False
+    options["constraints"] = invalid
     with pytest.raises(ValueError, match="constraint"):
         runner()(tmp_path / "run", **options)
-    assert state(tmp_path / "run")[0]["progress"]["next_block"] == 0
+    if declare_gauge:
+        assert state(tmp_path / "run")[0]["progress"]["next_block"] == 0
+    else:
+        assert not (tmp_path / "run").exists()
 
 
 def test_continue_policy_commits_budget_exhausted_blocks_and_counts_them(tmp_path):
@@ -544,3 +559,32 @@ def test_fused_block_run_matches_eager_and_is_part_of_identity(tmp_path):
         runner()(tmp_path / "fused", resume=True, **dict(case(tmp_path), device=device))
     with pytest.raises(ValueError, match="kernel must be eager or fused"):
         runner()(tmp_path / "bad", **dict(case(tmp_path), kernel="triton"))
+
+
+def test_legacy_checkpoint_with_quantized_gauge_refused_before_writing(tmp_path, monkeypatch):
+    import block_solver
+
+    options = case(tmp_path)
+    root = tmp_path / "legacy"
+    codec = BlockStore._encode
+    with monkeypatch.context() as legacy:
+        legacy.setattr(BlockStore, "_encode", staticmethod(lambda values, exact: codec(values, None)))
+
+        def stop():
+            m = json.loads((root / "CHECKPOINT.json").read_bytes())
+            return m["progress"].get("next_block") == 1
+
+        assert block_solver.solve_blocks(root, stop=stop, **options)["status"] == "CHECKPOINTED_STOP"
+    manifest = json.loads((root / "CHECKPOINT.json").read_bytes())
+    manifest["progress"].pop("exact_anchors_on_committed_chunks")
+    manifest["progress"].pop("first_exact_sweep")
+    (root / "CHECKPOINT.json").write_text(json.dumps(manifest))
+    assert state(root)[1].flat[0] != 0.0
+
+    def files():
+        return {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()}
+
+    before = files()
+    with pytest.raises(ValueError, match="rounded fixed values"):
+        block_solver.solve_blocks(root, resume=True, **options)
+    assert files() == before

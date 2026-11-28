@@ -1,5 +1,6 @@
 """Compare the production line searches to Lean using the direction actually written."""
 
+import hashlib
 import json
 import subprocess
 from fractions import Fraction
@@ -172,8 +173,18 @@ def test_coarse_step_matches_saved_global_correction(tmp_path, monkeypatch, scal
 
     monkeypatch.setattr(CoarseSpace, "solver", scaled_solver)
     root = tmp_path / "coarse"
-    saved_vector = root / "COARSE_CORRECTION.npy"
-    status = _solve(root, coarse_factor=2, coarse_workers=1, stop=saved_vector.is_file)
+
+    def published():
+        manifest = json.loads((root / "CHECKPOINT.json").read_text())
+        return "correction_file" in manifest["progress"].get("coarse", {})
+
+    status = _solve(root, coarse_factor=2, coarse_workers=1, stop=published)
+    manifest = json.loads((root / "CHECKPOINT.json").read_text())
+    assert manifest["progress"]["next_block"] == 0
+    coarse = manifest["progress"]["coarse"]
+    saved_vector = root / coarse["correction_file"]
+    digest = hashlib.sha256(saved_vector.read_bytes()).hexdigest()
+    assert coarse["correction_sha256"] == digest and saved_vector.name == f"COARSE_CORRECTION.{digest}.npy"
     assert status["status"] == "CHECKPOINTED_STOP"
     assert stats["gain"] == pytest.approx(result["gain"])
     assert stats["curvature"] == pytest.approx(result["curvature"])

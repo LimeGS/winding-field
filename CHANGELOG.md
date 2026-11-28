@@ -6,6 +6,20 @@ versions follow the GitHub releases.
 ## [Unreleased]
 
 ### Fixed
+- Exact grid samples use only contributing corners. AFV fibres validate block continuity.
+  Hemisphere directors preserve off-seam components across crops. Both arrival routes
+  honor CT/material conflicts and CT sources declare how missing chunks are interpreted.
+- Absolute observations determine the field offset. Solvers report residuals across
+  representable scales, robust fits use the Huber objective, and tile comparison receipts
+  distinguish agreement from convergence of the assembled field.
+- Reserved geometry metrics check source identity, frame, observation support, fitted
+  scale and signed sheet order. Physical validation reports the number of eligible traces.
+- Checkpoints publish immutable coarse corrections alongside the manifest and preserve
+  prescribed anchors in the decoded field. Resume checks already committed anchors in
+  older checkpoints before advancing.
+- The active local energy guard checks the core as decoded by the checkpoint codec.
+  Coupled blocks of one colour see the preceding accepted updates. Independent blocks
+  can still be solved in parallel.
 - Block solves read prescribed exterior fibre endpoints at their exact values, including
   before the owning block is first written. A pending coarse correction applies only to
   free nodes. Two-level Schwarz measures each residual against the same global reference
@@ -14,6 +28,11 @@ versions follow the GitHub releases.
   earlier solver. A previous checkpoint can still be used with its original version.
 
 ### Added
+- Optional field-error tolerances for supported quadratic and robust solves, in field units
+  at the low-level solver and in turns in dataset configurations. Reopened complete block
+  fields can request a final global residual check.
+- A standalone Lean checker certifies a small saved FP32/FP64 field against independently
+  supplied rational observations, exactly or within a stated excess-energy budget.
 - `solve_blocks(colours=8)` (opt-in): colour-batched sweeps. Blocks are grouped by the
   parity of their chunk key (2 x 2 x 2); every block of a batch reads the field as it was
   before the batch (pairs and coarse correction included) and the batch commits in block

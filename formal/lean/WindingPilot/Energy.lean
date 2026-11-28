@@ -281,6 +281,22 @@ theorem curvature_from_residuals (nodes : List Nat) (rows : List Row) (x d : Fie
       curvature nodes rows d := by
   simpa only [residual_difference] using curvature_from_normal nodes rows d
 
+/-- The change for any delivered increment is determined by the two endpoint residuals.
+Here d is the difference of the decoded fields on a common integer scale. -/
+theorem decoded_energy_difference (nodes : List Nat) (rows : List Row) (x d : Field) :
+    energy nodes rows (addField x d) 1 - energy nodes rows x 1 =
+      -(dot nodes (nodeResidual nodes rows x) d +
+        dot nodes (nodeResidual nodes rows (addField x d)) d) := by
+  rw [gain_from_residual, gain_from_residual]
+  induction rows with
+  | nil => simp [energy, gain, total]
+  | cons r rs ih =>
+    simp only [energy, gain, total_cons, residual_add] at ih ⊢
+    have row_identity (w z t : Int) :
+        w * ((z-t)*(z-t)) - w*(z*z) = -(w*(z*t) + w*((z-t)*t)) := by poly
+    have hr := row_identity (r.weight : Int) (residual nodes r x 1) (response nodes r d)
+    omega
+
 def restricted (nodes : List Nat) (free : Nat → Bool) (p : Nat → Nat → Int) (y : Field) : Field :=
   fun j => total nodes fun i => (if free i then p i j else 0) * y i
 

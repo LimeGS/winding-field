@@ -97,7 +97,9 @@ file. There is no scan-name registry, implicit AFV, machine-directory search or
 inferred `/4` conversion. See the [configuration guide](DATASET.md) and the
 [editable example](examples/dataset.example.json).
 
-Without declared physical anchors, the generic solver uses a numerical zero gauge.
+The generic solver pins node zero when fixed values, reference penalties and
+constraint rows all leave the constant field level undetermined. Its optional
+`field_atol` controls algebraic error in field units ([derivation](docs/METHOD.md#algebraic-accuracy-in-field-units)).
 Black pixels on an arbitrary crop boundary are **not** automatically exterior
 evidence: supply a hash-bound fixed cache or explicitly identified exterior faces
 when that boundary condition is justified.
@@ -142,7 +144,7 @@ unchanged and change only how fast and in how much memory it converges:
 | `preconditioner="amg"` | Smoothed-aggregation algebraic multigrid ([`field_amg.py`](src/field_amg.py)) instead of Jacobi. CG iterations grow only slowly with block size. Built with Torch on the solve device; `setup="pyamg"` needs the `amg` extra. Recorded in the block run identity, so a run cannot switch on resume. |
 | `solve_blocks(coarse_factor=k)` | Two-level multiplicative Schwarz: each sweep starts with a Galerkin coarse correction on every `k`-th node ([`field_block_coarse.py`](src/field_block_coarse.py)), so long-range error is corrected in every sweep instead of travelling one block per sweep. Part of the run identity; not available with `partial_order`. |
 | `solve_blocks(checkpoint="sweep")` | Keeps committed cores in RAM and publishes them once per sweep in the background. A crash resumes from the last published sweep. |
-| `field_memory.plan_memory(shape, chunk, halo)` | Picks the `disk`, `field` or `all` tier from the memory available at start (cgroup limits included) and returns the cache budgets and checkpoint mode for it. |
+| `field_memory.plan_memory(shape, chunk, halo)` | Picks the `disk`, `field` or `all` tier from the memory available at start (cgroup limits included) and returns the cache budgets and checkpoint mode for it. Set `wide_anchor_chunks=None` when dense anchors or an active local energy guard can require lossless storage on any core. |
 | [`field_schwarz.solve_schwarz`](src/field_schwarz.py) | In-memory two-level Schwarz with flexible-CG outer iteration, for validation up to a few hundred million nodes. |
 
 Runs on CPU or CUDA (`device="cuda"`); Jacobi runs written by 1.x resume byte-identically.

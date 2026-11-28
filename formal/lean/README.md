@@ -42,7 +42,7 @@ For positive mass the proof represents each centered residual and normal equatio
 
 For a weighted least-squares objective `E(x) = Σ w_s (t_s − C_s x)²` and a proposed direction `d`, set `g = dᵀr(x)` and `c = dᵀAd`. The exact change is `E(x + a d) − E(x) = a² c − 2 a g`. The local direction keeps only owned free components of the crop update. With positive curvature the local guard accepts the full step if `2g ≥ c`, including equality. Otherwise it uses `max(0, g/c)`. The coarse direction is the masked prolongation of the proposed coarse correction, with step `clamp(g/c, 0, 1)`. Both rules return zero for nonpositive curvature. The kernel checks nonincrease for the direction and field used to compute these quantities. For a rational step `a = n/d`, the reported post-step energy numerator has denominator `d²`. [Energy theorems](WindingPilot/Energy.lean)
 
-Two simultaneous updates computed from a shared field have an additional term `2 uᵀAv`. The batch theorem gives nonincrease if each individual update is nonincreasing and the coupling is nonpositive. The coupling vanishes if each observation row sees at most one of the two updates. Disjoint ownership alone leaves open the possibility of a pair crossing cores. In the verified two-node example, either accepted full step lowers energy from 4 to 1, while applying both raises it to 16. The production runner evaluates the local guard for a nonzero move when `halo > 1` and `local_step` is active. Setting it to `True` enables it from the first sweep. The default `"auto"` requires a coarse level and activates when the relative residual first rises above its previous value, then stays active. The single-step result requires the energy policy to use coefficients for the actual commit. Convergence of arbitrary sweeps and energy behavior with a disabled guard are outside that result. [Batch identity and example](WindingPilot/Energy.lean)
+Two simultaneous updates computed from a shared field have an additional term `2 uᵀAv`. The batch theorem gives nonincrease if each individual update is nonincreasing and the coupling is nonpositive. The coupling vanishes if each observation row sees at most one of the two updates. Disjoint ownership alone leaves open the possibility of a pair crossing cores. In the verified two-node example, either accepted full step lowers energy from 4 to 1, while applying both raises it to 16. With `local_step=True`, the production runner checks the decoded core at every halo width, even when the solver returned its starting values. The default `"auto"` activates on a coarse residual increase when `halo > 1`. The preliminary line search for a wide halo uses the floating-point crop residuals. A separate outward-rounded CPU check uses the decoded endpoints and the original grid and stencil rows, including exterior slots and complete consensus groups. It tries the ordinary codec, then an exact encoding of the proposal. If neither passes, it preserves the feasible baseline exactly. A callback supplies its own conditional rows. The baseline includes prescribed anchors and any pending coarse correction. The coarse step is evaluated separately, and changes between partially materialized checkpoints can include both steps. Convergence of arbitrary sweeps and energy behavior with a disabled guard are outside that result. [Batch identity and example](WindingPilot/Energy.lean)
 
 For a mixture of independent observations and several consensus groups, the model centers each group’s stencil coefficients **and** targets and then puts all rows in the same units. Let `K` be the product of the positive group denominators. Independent rows scale by `K`. Group `g` scales its centered numerators by `K / D_g`. Every contribution then has common energy denominator `K²`. The local and coarse nonincrease corollaries cover this mixed objective, and multiplying gain and curvature by the same positive integer preserves the rational step. The common product is a device for the proof. Production can compute each group mean directly. [Mixed energy and step invariance](WindingPilot/GroupedEnergy.lean)
 
@@ -84,3 +84,38 @@ The same executable accepts a `contract` field for the other Schwarz calculation
 | `energy-coarse` | `coarseCorrection` and optional `groups` | Prolonged direction and the same energy quantities |
 
 Both energy modes accept the same group labels as `mixed-residual` (`-1` for an independent row, nonnegative labels for consensus groups). When `groups` is present, the result includes `energyScale`, the square of the product of the group denominators. Divide `before`, `gain` and `curvature` by this scale to recover their physical values. The `step` pair is the step numerator and denominator. The physical post-step energy equals `afterNumerator / (energyScale × step[1]²)`. Omit `groups` for independent rows with implicit scale 1.
+
+## Certify a saved field against independent observations
+
+For a small regression volume, give the verifier a problem written from the input measurements
+and an FP32 or FP64 NPY produced by any solver. From the repository root run:
+
+```sh
+(cd formal/lean && lake --wfail build)
+python formal/lean/scripts/certify_field.py problem.json field.npy --proof result.lean
+```
+
+For a two-node field with a zero edge increment and an absolute observation of 2 on node 1,
+the following problem has exact solution `[2,2]`. Indices are flat C-order ZYX. Each row
+describes the signed sum of its nodal terms, its target and its nonnegative weight.
+
+```json
+{"shape_zyx":[1,1,2],"anchors":[],"observations":[
+  {"terms":[[0,-1],[1,1]],"target":0,"weight":1},
+  {"terms":[[1,1]],"target":2,"weight":1}
+]}
+```
+
+Use integers or rational strings (e.g. `"3/8"`) for measured quantities, and
+`[node,value]` entries for hard anchors. Optional `sources` entries bind supporting files by
+`path` relative to the spec and `sha256`. The tool checks candidate dimensions, covers every
+node exactly once and converts the finite floats to their exact dyadic values. By default it
+checks global optimality. For a bound on absolute excess weighted energy, supply
+`--budget 1/1000000 --witness flux.json`, where the witness is a list of exact values in
+observation units, one per row, in the same order. It must balance on free nodes.
+The zero witness is always balanced and gives a loose upper bound equal to the candidate energy.
+The kernel checks the generated integer problem. Clearing denominators scales the budget by
+the same factor as the objective. The receipt binds the field, problem and generated proof by
+SHA-256; rejection returns a nonzero exit code. The JSON/NPY translation is part of the
+trusted bridge. This tool checks supplied affine observations. It cannot infer input
+completeness, CT calibration or anatomical sheet identity from their hashes.

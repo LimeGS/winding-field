@@ -165,6 +165,7 @@ import WindingPilot.DualBound
 #print axioms WindingPilot.Energy.gain_from_residual
 #print axioms WindingPilot.Energy.curvature_from_normal
 #print axioms WindingPilot.Energy.residual_difference
+#print axioms WindingPilot.Energy.decoded_energy_difference
 #print axioms WindingPilot.Energy.curvature_from_residuals
 #print axioms WindingPilot.Energy.prolonged_at
 #print axioms WindingPilot.Energy.masked_transfer_adjoint
@@ -209,6 +210,7 @@ import WindingPilot.DualBound
 #print axioms WindingPilot.Optimality.stationary_global_minimum
 #print axioms WindingPilot.Optimality.check_iff
 #print axioms WindingPilot.Optimality.check_certifies_global_minimum
+#print axioms WindingPilot.Optimality.checkVolume_sound
 #print axioms WindingPilot.Optimality.curvature_pos_of_witness
 #print axioms WindingPilot.Optimality.stationary_strict_of_witness
 #print axioms WindingPilot.Optimality.objective_eq_energy
@@ -224,3 +226,5 @@ import WindingPilot.DualBound
 #print axioms WindingPilot.DualBound.checkFeasible_iff
 #print axioms WindingPilot.DualBound.clear_budget
 #print axioms WindingPilot.DualBound.accepts_sound
+
+#print axioms WindingPilot.DualBound.acceptsVolume_sound

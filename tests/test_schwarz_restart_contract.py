@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ import numpy as np
 import pytest
 from test_block_coarse import field
 
+import block_solver
 from block_solver import solve_blocks
 from constraint_templates import StencilConstraints
 from field_store import BlockStore
@@ -135,5 +137,51 @@ def test_sigkill_resume_matches_uninterrupted_schwarz(tmp_path, checkpoint, dtyp
     ]
 
 
+def _kill_after_second_generation(root):
+    original_publish = block_solver._save_coarse_generation
+    original_flush = BlockStore._write_back
+    blocked = threading.Event()
+    published = 0
+
+    def slow_disk(store, *args):
+        if threading.current_thread().name.startswith("field-flush"):
+            blocked.set()
+            threading.Event().wait(30)
+        return original_flush(store, *args)
+
+    def interrupt(path, correction):
+        nonlocal published
+        generation = original_publish(path, correction)
+        published += 1
+        if published == 2:
+            assert blocked.wait(3)
+            os.kill(os.getpid(), signal.SIGKILL)
+        return generation
+
+    with (
+        patch.object(BlockStore, "_write_back", slow_disk),
+        patch.object(block_solver, "_save_coarse_generation", interrupt),
+    ):
+        _solve(root, "sweep", "float64")
+
+
+def test_crash_between_correction_and_manifest_preserves_previous_checkpoint(tmp_path):
+    root = tmp_path / "crashed"
+    child = subprocess.run([sys.executable, __file__, str(root), "generation"], timeout=60)
+    assert child.returncode == -signal.SIGKILL
+    pending = json.loads((root / "CHECKPOINT.json").read_text())["progress"]
+    assert (pending["sweep"], pending["next_block"]) == (1, 0)
+    assert (root / pending["coarse"]["correction_file"]).is_file()
+    assert len(list(root.glob("COARSE_CORRECTION.*.npy"))) == 2
+
+    assert _solve(root, "sweep", "float64", resume=True)["status"] == "SWEEP_BUDGET_REACHED"
+    _solve(tmp_path / "baseline", "sweep", "float64")
+    np.testing.assert_array_equal(field(root)[0], field(tmp_path / "baseline")[0])
+    assert len(list(root.glob("COARSE_CORRECTION.*.npy"))) == 1
+
+
 if __name__ == "__main__":
-    _kill_after_commit(Path(sys.argv[1]), sys.argv[2], sys.argv[3])
+    if sys.argv[2] == "generation":
+        _kill_after_second_generation(Path(sys.argv[1]))
+    else:
+        _kill_after_commit(Path(sys.argv[1]), sys.argv[2], sys.argv[3])

@@ -18,7 +18,9 @@ from pathlib import Path
 
 import numpy as np
 
-from dataset_config import load_dataset, mode_constraints
+from dataset_config import field_accuracy_options, load_dataset, mode_constraints, record_field_accuracy
+from evaluation_split import write_fibre_fit
+from paris_pair_check import load_support, support_path
 from patch_check import sha256
 
 
@@ -102,6 +104,8 @@ def predict(args):
         dataset_config_sha256=dataset["config_sha256"],
         development_sha256=sha256(args.development),
         global_step=step,
+        frame=dataset["frame"],
+        voxel_um=dataset["voxel_um"],
         lam=dataset.get("constraints", {}).get("pair_weight", 3),
         rtol=dataset.get("solver", {}).get("rtol", 0.001),
         maxiter=dataset.get("solver", {}).get("maxiter", 4000),
@@ -122,6 +126,11 @@ def predict(args):
         label_access_limitation="Current bundled baseline skips winding-label loading in prediction-only mode; historical runs did not. No OS access isolation.",
         started_utc=time.time(),
     )
+    solver_options = dataset.get("solver", {})
+    accuracy = field_accuracy_options(solver_options, step)
+    if accuracy:
+        config["field_atol_turns"] = solver_options["field_atol_turns"]
+        config["field_accuracy_scope"] = "candidate; legacy seed and comparison retain their own residual criterion"
     (out / "frozen_config.json").write_text(json.dumps(config, indent=2) + "\n")
     artifacts = []
     for i, group in enumerate(geometry["initial_test"]["groups"]):
@@ -143,6 +152,8 @@ def predict(args):
             "--spacing",
             *map(str, spacing),
         ]
+        if accuracy and args.legacy_solver.resolve() == Path(__file__).resolve().with_name("paris_solve.py"):
+            command.append("--legacy-initializer")
         with (out / f"group{i}_baseline.log").open("x") as f:
             subprocess.run(
                 command,
@@ -189,8 +200,17 @@ def predict(args):
             device=args.device or dataset.get("solver", {}).get("device", "cpu"),
             rtol=config["rtol"],
             maxiter=config["maxiter"],
+            **accuracy,
         )
+        record_field_accuracy(info, solver_options, step)
         name = out / f"group{i}_candidate.npy"
+        meta["fibre_fit"] = write_fibre_fit(
+            Path(str(name) + ".fit.json"),
+            meta["afv_sha256"],
+            meta["split_assignment_sha256"],
+            meta["constraint_fibre_ids"],
+            parents=[(baseline_meta, Path(str(baseline) + ".json"))],
+        )
         save_field(name, field, meta, info, step=step)
         if (
             sha256(baseline) != baseline_identity["field_sha256"]
@@ -236,8 +256,6 @@ def score(args):
         or extra["metadata_sha256"] != sha256(extra["field"] + ".json")
     ):
         raise ValueError("global prediction identity differs from pre-unsealing seal")
-    if sha256(args.labels) != seal["labels_expected_sha256"]:
-        raise ValueError("sealed label identity mismatch")
     for art in seal["artifacts"]:
         for kind in ("baseline", "candidate"):
             if (
@@ -245,7 +263,41 @@ def score(args):
                 or sha256(art[kind] + ".json") != art[kind + "_metadata_sha256"]
             ):
                 raise ValueError("prediction changed after sealing")
-    records, _, exclusions = load_pair_records(args.labels)
+    # Old seals omitted the frozen calibration from config. Their first hash-verified
+    # primary sidecar still supplies a reference shared by every method and region.
+    artifacts = seal["artifacts"]
+    if not artifacts:
+        raise ValueError("sealed scoring requires a primary field")
+    first = json.loads(Path(artifacts[0]["candidate"] + ".json").read_text())
+    config = seal.get("config", {})
+    frame = config.get("frame", first["frame"])
+    step = config.get("global_step", first["step"])
+    unit = config.get("voxel_um", first.get("voxel_um"))
+    fields = {art[kind]: art[kind + "_sha256"] for art in artifacts for kind in ("candidate", "baseline")}
+    if extra:
+        fields[extra["field"]] = extra["field_sha256"]
+    sources = {}
+    for path, field_hash in fields.items():
+        metadata_path = Path(path + ".json")
+        meta = json.loads(metadata_path.read_text())
+        if meta.get("field_sha256", field_hash) != field_hash:
+            raise ValueError("sealed metadata field identity differs")
+        if meta["frame"] != frame or not np.isclose(meta["step"], step, rtol=1e-12, atol=0):
+            raise ValueError("sealed prediction differs from the frozen frame or calibration")
+        if unit is not None and (
+            meta.get("voxel_um") is None or not np.isclose(meta["voxel_um"], unit, rtol=1e-12, atol=0)
+        ):
+            raise ValueError("sealed prediction world units differ")
+        if ("solver" in meta and meta["solver"].get("converged") is not True) or meta.get(
+            "pilot_gate_status", "PASS"
+        ) != "PASS":
+            raise ValueError("sealed prediction declares a failed solve or pilot")
+        field = np.load(path, mmap_mode="r", allow_pickle=False)
+        support = load_support(meta, support_path(meta, metadata_path), field.shape)
+        sources[path] = (field, meta, support)
+    if sha256(args.labels) != seal["labels_expected_sha256"]:
+        raise ValueError("sealed label identity mismatch")
+    records, _, exclusions = load_pair_records(args.labels, expected_frame=frame)
     results = {k: [] for k in ("baseline", "candidate", "constant_control")}
     if extra:
         results["whole_coarse_secondary"] = []
@@ -255,11 +307,10 @@ def score(args):
         for kind in results:
             source = "candidate" if kind == "constant_control" else kind
             path = extra["field"] if kind == "whole_coarse_secondary" else art[source]
-            field = np.load(path, mmap_mode="r")
-            meta = json.loads(Path(path + ".json").read_text())
+            field, meta, support = sources[path]
             if kind == "constant_control":
-                field = np.zeros(field.shape, np.float32)
-            rows, _ = score_pairs(field, meta, selected)
+                field = np.where(np.isfinite(field), 0.0, np.nan)
+            rows, _ = score_pairs(field, meta, selected, support=support)
             for row in rows:
                 row["region_cluster_id"] = group["group_id"]
             results[kind].extend(rows)

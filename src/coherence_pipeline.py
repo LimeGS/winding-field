@@ -115,13 +115,17 @@ def compile_fibres(
     mass = []
     groups = []
     kept = []
+    pair_fibre_ids = set()
     lost = 0
+    unsupported_input = 0
+    unusable = 0
     segments = 0
     max_xyz = np.full(3, -np.inf)
     for fibre in fibres:
         p = np.asarray(fibre["points_xyz"], float)
         fid = fibre["fibre_id"]
         valid, charts = observed_points(p, origin, spacing, shape, support, chart_volume)
+        unsupported_input += int((~valid).sum())
         if chart_volume is not None:
             if chart_volume.shape != tuple(shape):
                 raise ValueError("chart/grid mismatch")
@@ -153,10 +157,13 @@ def compile_fibres(
                 s = arclength(points, voxel_mm)
                 i, j = _sample_arclength_pairs(s, fid)
                 if len(i):
+                    pair_fibre_ids.add(int(fid))
                     a.append(points[i])
                     b.append(points[j])
         if used:
             kept.append(int(fid))
+        else:
+            unusable += 1
     if not samples or not a:
         raise ValueError("no usable fibre observations")
     pair = pair_constraints(np.concatenate(a), np.concatenate(b), origin, spacing, shape, pair_weight, support=support)
@@ -179,10 +186,13 @@ def compile_fibres(
     )
     audit = dict(
         fibre_ids=kept,
+        pair_fibre_ids=sorted(pair_fibre_ids),
         segments=segments,
         pair_rows=pair.matrix.shape[0],
         samples=consensus.matrix.shape[0],
         unsupported_samples=lost,
+        unsupported_input_points=unsupported_input,
+        unusable_fibres=unusable,
         pitch_mm=pitch_mm,
         pair_weight=pair_weight,
         max_sample_xyz=max_xyz.tolist(),

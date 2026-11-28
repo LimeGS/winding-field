@@ -185,3 +185,131 @@ def test_reused_local_workspaces_give_the_same_field():
     reused, b = solve_schwarz(target, weights, reuse_local=True, **options)
     assert a["converged"] and b["converged"] and a["iterations"] == b["iterations"]
     np.testing.assert_allclose(reused, fresh, atol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"weights": [[[0.0, 1.0]]]},
+        {"weights": [[[1.0, np.inf]]]},
+        {"target_xyz": np.zeros((1, 1, 2, 3), complex)},
+        {"spacing_xyz": (1, -1, 1)},
+        {"spacing_xyz": (1, 1)},
+        {"pairs": [0, 1]},
+        {"pairs": [[0.4, 1.0]]},
+        {"pairs": [[True, False]]},
+        {"lam": -1},
+        {"local_maxiter": -1},
+        {"local_rtol": np.nan},
+        {"field_atol": np.inf},
+        {"local_preconditioner": "unknown"},
+        {"coarse_kind": "other"},
+        {"direct_coarse_limit": -1},
+        {"initial": np.zeros((2, 1, 1))},
+        {"initial": [[[np.nan, 0.0]]]},
+        {"restricted": 1},
+        {"reuse_local": "yes"},
+        {"callback": True},
+    ],
+)
+def test_invalid_data_and_settings_rejected_at_a_stationary_initial_field(damage):
+    kwargs = dict(
+        target_xyz=np.zeros((1, 1, 2, 3)), weights=np.ones((1, 1, 2)), chunk=2, halo=0, maxiter=0, coarse_factor=None
+    )
+    with pytest.raises(ValueError):
+        solve_schwarz(**(kwargs | damage))
+
+
+@pytest.mark.parametrize("weight", [1e-200, 1.0, 1e200])
+@pytest.mark.parametrize("with_pair", [False, True])
+def test_relative_residual_and_field_budget_are_invariant_to_uniform_weights(weight, with_pair):
+    g = np.zeros((1, 1, 2, 3))
+    g[..., 0] = 1
+    options = dict(chunk=2, halo=0, coarse_factor=None, local_preconditioner="jacobi", rtol=1e-6)
+    if with_pair:
+        options.update(pairs=[[0, 1]], lam=weight)
+    field, receipt = solve_schwarz(g, np.full(g.shape[:3], weight), maxiter=0, **options)
+    assert not receipt["converged"] and receipt["reason"] == "maxiter"
+    assert receipt["relative_residual"] == pytest.approx(1)
+    assert receipt["residual_scale"] / weight == pytest.approx(1)
+    assert receipt["residual_norm"] / weight == pytest.approx(1)
+    assert receipt["sweeps"] == receipt["local"]["local_solves"] == 0
+    assert receipt["convergence_criterion"] == "residual"
+    field, receipt = solve_schwarz(g, np.full(g.shape[:3], weight), field_atol=1e-12, maxiter=3, **options)
+    assert receipt["converged"] and receipt["field_error_bound"] <= 1e-12
+    assert receipt["convergence_criterion"] == "residual_and_field_error_bound"
+    np.testing.assert_allclose(field.ravel(), [0, 0.5 if with_pair else 1.0], rtol=0, atol=1e-12)
+
+
+def test_report_uses_recomputed_residual_and_does_not_spend_an_extra_sweep():
+    rng = np.random.default_rng(0)
+    shape = (3, 3, 6)
+    weight = rng.uniform(0.5, 2, shape)
+    target = rng.normal(size=(*shape, 3))
+    for rtol, budget in ((2e-16, 8), (1e-14, 1)):
+        _, info = solve_schwarz(
+            target,
+            weight,
+            chunk=3,
+            halo=1,
+            coarse_factor=2,
+            local_rtol=1e-17,
+            local_preconditioner="jacobi",
+            rtol=rtol,
+            maxiter=budget,
+        )
+        assert info["sweeps"] <= budget
+        assert info["relative_residual"] == info["residual_history"][-1]
+        assert info["converged"] == (info["relative_residual"] <= rtol)
+        assert (info["reason"] == "converged") == info["converged"]
+
+
+def test_absolute_field_gate_uses_edge_misfit_of_returned_field_at_a_large_anchor():
+    g = np.zeros((1, 1, 2, 3))
+    g[..., 0] = 1
+    fixed = np.array([[[2.0**54, np.nan]]])
+    _, receipt = solve_schwarz(
+        g,
+        np.ones(g.shape[:-1]),
+        fixed=fixed,
+        chunk=2,
+        halo=0,
+        coarse_factor=None,
+        local_preconditioner="jacobi",
+        field_atol=0.1,
+    )
+    assert not receipt["converged"] and receipt["reason"] == "field_accuracy"
+    assert receipt["field_residual_norm"] == 1
+    assert receipt["field_error_bound"] >= 1
+
+
+def test_rounded_observation_mean_cannot_certify_zero_field_error():
+    big = 2.0**54
+    g = np.zeros((1, 1, 2, 3))
+    g[0, 0, :, 0] = [2.0, 2 * big]
+    # The exact target increment is big+1; adding the prescribed -big gives free value 1.
+    field, receipt = solve_schwarz(
+        g,
+        np.ones(g.shape[:-1]),
+        fixed=[[[-big, np.nan]]],
+        initial=[[[-big, 0.0]]],
+        chunk=2,
+        halo=0,
+        coarse_factor=None,
+        local_preconditioner="jacobi",
+        field_atol=0.01,
+        maxiter=0,
+    )
+    assert not receipt["converged"]
+    assert receipt["field_error_bound"] >= abs(field[0, 0, 1] - 1.0)
+    assert receipt["field_residual_upper"] >= 1.0
+
+
+def test_field_gate_checks_prescribed_integer_before_float64_conversion():
+    options = dict(chunk=2, halo=0, coarse_factor=None, maxiter=0, field_atol=1e-6)
+    target, weights = np.zeros((1, 1, 1, 3)), np.ones((1, 1, 1))
+    with pytest.raises(ValueError, match=r"declared fixed exactly in float64"):
+        solve_schwarz(target, weights, fixed=[[[2**53 + 1]]], **options)
+    field, receipt = solve_schwarz(target, weights, fixed=[[[2**53 + 2]]], **options)
+    assert int(field.item()) == 2**53 + 2
+    assert receipt["converged"] and receipt["max_anchor_error"] == receipt["field_error_bound"] == 0

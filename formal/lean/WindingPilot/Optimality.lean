@@ -167,6 +167,18 @@ theorem check_certifies_global_minimum (p : Problem) (x : QField) (h : check p x
   obtain ⟨hx, hstat⟩ := (check_iff p x).mp h
   exact ⟨hx, stationary_global_minimum p x hx hstat⟩
 
+/-- The independently specified ZYX shape fixes the complete, ordered domain. -/
+def coversVolume (nz ny nx : Nat) (p : Problem) : Bool :=
+  decide (0 < nz*ny*nx) && (p.nodes == List.range (nz*ny*nx))
+
+theorem checkVolume_sound (nz ny nx : Nat) (p : Problem) (x : QField)
+    (h : (coversVolume nz ny nx p && check p x) = true) :
+    0 < nz*ny*nx ∧ p.nodes = List.range (nz*ny*nx) ∧ Feasible p x ∧
+      ∀ y : QField, Feasible p y →
+        ((y.den : Int)*y.den) * objectiveNumerator p x ≤ ((x.den : Int)*x.den) * objectiveNumerator p y := by
+  simp only [coversVolume, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  exact ⟨h.1.1, h.1.2, check_certifies_global_minimum p x h.2⟩
+
 /-- A positive-weight row that distinguishes two fields witnesses strictly
 positive curvature. This is the exact obstruction to uniqueness on free nodes. -/
 theorem curvature_pos_of_witness (nodes : List Nat) (rows : List Row) (d : Field)

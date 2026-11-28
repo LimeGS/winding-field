@@ -2,6 +2,25 @@ import numpy as np
 import pytest
 
 
+@pytest.mark.parametrize("encoded", [(1, 255), (2, 254)])
+@pytest.mark.parametrize("staggered", [False, True])
+def test_hemisphere_resampling_orients_native_directors_before_interpolating(paris_inputs, encoded, staggered):
+    from conftest import LB
+
+    from paris_data import load_paris_box
+
+    nx = paris_inputs.volumes[f"{LB}_nx.ome.zarr/4"]
+    nx[:, :, 0::2], nx[:, :, 1::2] = encoded
+    if staggered:
+        # ny is constant, with its own declared spacing. Its knots still bound the interpolator.
+        paris_inputs.dataset["sources"]["ny"]["spacing_xyz"] = [8, 4, 4]
+        paris_inputs.dataset["sources"]["ny"]["origin_xyz"] = [2, 0, 0]
+    g, _, _, meta = load_paris_box([18, 16, 16], [82, 64, 48], spacing=16, dataset=paris_inputs.dataset)
+    assert np.all(g[..., 0] > 0)
+    np.testing.assert_allclose(g[..., 1:], 0, atol=1e-7)
+    assert len(meta["source_receipts"]) == 4
+
+
 def test_radial_orientation_uses_physical_xyz_every_axis():
     from paris_data import orient_radial
 
@@ -137,3 +156,55 @@ def test_configured_split_is_respected_by_shared_local_observation_loader(paris_
     )
     assert len(pairs) == 1 and meta["constraint_fibre_ids"] == [2]
     assert meta["fibre_split_sha256"] == sha256(path)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_staggered_hemisphere_sample_has_same_value_in_a_crop_or_large_volume(tmp_path, swap):
+    from paris_data import _hemisphere_normals
+
+    sources = {}
+    encoded = [([145, 145, 145, 160, 160, 160], 1), ([128, 245, 245, 245], 2)]
+    for name, (values, pitch) in zip(("nx", "ny"), reversed(encoded) if swap else encoded):
+        path = tmp_path / (name + ".npy")
+        np.save(path, np.broadcast_to(np.array(values, dtype=np.uint8), (2, 2, len(values))))
+        sources[name] = dict(path=str(path), frame="example", spacing_xyz=[pitch, 1, 1], origin_xyz=[0, 0, 0])
+    dataset = dict(frame="example", sources=sources)
+    cp = np.array([[-10.0, -10.0, 0], [-10.0, -10.0, 2]])
+    x = np.array([1.5, 0, 0])
+
+    def sample(size):
+        return _hemisphere_normals(dataset, x, np.ones(3), (1, 1, size), cp, [])[0, 0]
+
+    np.testing.assert_array_equal(sample(1)[0], sample(3)[0])
+    # Independent analytic interpolation of normalized native directors at x=0 and x=2.
+    normals = []
+    for varying in (128, 245):
+        a, b = (varying, 145) if swap else (145, varying)
+        nx, ny = (a - 128) / 127, (b - 128) / 127
+        normals.append(np.array([nx, ny, np.sqrt(1 - nx**2 - ny**2)]))
+    n = 0.25 * normals[0] + 0.75 * normals[1]
+    np.testing.assert_allclose(sample(1)[0], n / np.linalg.norm(n), atol=1e-6)
+    # A second variable channel now fails at x=2.5; the first point remains reproducible.
+    changing = "nx" if swap else "ny"
+    np.save(sources[changing]["path"], np.broadcast_to(np.array([128, 245, 128, 180], np.uint8), (2, 2, 4)))
+    np.testing.assert_allclose(sample(1)[0], n / np.linalg.norm(n), atol=1e-6)
+    with pytest.raises(ValueError, match="ambiguous staggered"):
+        sample(2)
+
+
+def test_cancelled_directors_cannot_become_a_measured_zero_gradient(paris_inputs):
+    import json
+
+    from conftest import LB
+
+    from paris_data import load_paris_box
+
+    paris_inputs.volumes[f"{LB}_nx.ome.zarr/4"].fill(255)
+    paris_inputs.volumes[f"{LB}_ny.ome.zarr/4"].fill(128)
+    centerline = paris_inputs.root / "umbi.json"
+    centerline.write_text(json.dumps(dict(control_points=[dict(x=18, y=0, z=z) for z in (0, 100)])))
+    with pytest.raises(ValueError, match="positive density has an undefined orientation"):
+        load_paris_box([18, 16, 16], [82, 64, 48], spacing=16, dataset=paris_inputs.dataset)
+    paris_inputs.volumes[f"{LB}_grad_mag.ome.zarr/4"].fill(0)
+    g, _, _, _ = load_paris_box([18, 16, 16], [82, 64, 48], spacing=16, dataset=paris_inputs.dataset)
+    assert not g.any()

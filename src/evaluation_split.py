@@ -6,10 +6,12 @@ No winding labels or model scores are accepted. All coordinates are world XYZ.
 
 import hashlib
 import json
+from pathlib import Path
 
 import numpy as np
 
 from dataset_config import frame as validate_frame
+from patch_check import sha256
 
 
 def _digest(value):
@@ -137,6 +139,58 @@ def validate_fibre_split(manifest, afv_sha256):
             seen.add(fid)
     if seen != set(assignments):
         raise ValueError("incomplete group assignment")
+
+
+def read_fibre_fit(metadata, sidecar):
+    """Load and verify the complete producer-side list of constraint fibres."""
+    fit = metadata.get("fibre_fit")
+    if fit is None:
+        return None
+    path = (Path(sidecar).parent / fit["audit"]).resolve()
+    if sha256(path) != fit["sha256"]:
+        raise ValueError("candidate fitted-fibre audit hash mismatch")
+    if fit["ids_key"] not in ("pair_fibre_ids", "fibre_ids", "used_fibre_ids"):
+        raise ValueError("unknown fitted-fibre population")
+    audit = json.loads(path.read_text())
+    ids = audit[fit["ids_key"]]
+    if not isinstance(ids, list) or any(type(i) is not int or i < 0 for i in ids):
+        raise ValueError("invalid fitted fibre IDs")
+    return path, audit, set(ids)
+
+
+def write_fibre_fit(path, afv_sha256, split_assignment_sha256, fibre_ids, *, parents=()):
+    """Publish direct contributors and those inherited from any verified parent fields."""
+    if not afv_sha256 or not split_assignment_sha256:
+        return None
+    ids = set(fibre_ids)
+    parent_hashes = []
+    for metadata, sidecar in parents:
+        evidence = read_fibre_fit(metadata, sidecar)
+        if evidence is None or metadata.get("production") is True:
+            return None
+        _, audit, contributors = evidence
+        if (
+            audit.get("production") is not False
+            or audit.get("afv_sha256") != afv_sha256
+            or audit.get("split_assignment_sha256") != split_assignment_sha256
+        ):
+            return None
+        ids.update(contributors)
+        parent_hashes.append(sha256(sidecar))
+    path = Path(path)
+    with path.open("x") as stream:
+        json.dump(
+            dict(
+                production=False,
+                afv_sha256=afv_sha256,
+                split_assignment_sha256=split_assignment_sha256,
+                fibre_ids=sorted(ids),
+                parent_metadata_sha256=parent_hashes,
+            ),
+            stream,
+            indent=2,
+        )
+    return dict(audit=path.name, sha256=sha256(path), ids_key="fibre_ids")
 
 
 def build_split(

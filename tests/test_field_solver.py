@@ -344,3 +344,222 @@ def test_bad_nodal_reference_weights_are_rejected(solver, rw):
 def test_positive_nodal_weights_require_reference(solver):
     with pytest.raises(ValueError, match="requires reference"):
         solver.solve_field(np.zeros((2, 3, 4, 3)), np.ones((2, 3, 4)), reference_weight=np.ones((2, 3, 4)))
+
+
+@pytest.mark.parametrize("weight", [1e-200, 1e200])
+def test_float64_extreme_objective_scales_recover_the_ramp(solver, weight):
+    shape = (1, 1, 5)
+    target = np.broadcast_to([1, 0, 0], (*shape, 3))
+    field, receipt = solver.solve_field(target, np.full(shape, weight), dtype="float64")
+    assert receipt["converged"] and receipt["iterations"] > 0
+    assert receipt["residual_scale"] == weight
+    np.testing.assert_allclose(field.ravel(), np.arange(5), rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "reference_weight", [1e-50, np.full((1, 1, 3), 1e-50), torch.full((1, 1, 3), 1e-50, dtype=torch.float64)]
+)
+def test_unrepresentable_soft_anchor_cannot_claim_to_fix_the_gauge(solver, reference_weight):
+    shape = (1, 1, 3)
+    args = (np.zeros((*shape, 3)), np.ones(shape))
+    kwargs = dict(reference=np.full(shape, 3.0), reference_weight=reference_weight)
+    with pytest.raises(ValueError, match="representable"):
+        solver.solve_field(*args, **kwargs)
+    result, info = solver.solve_field(*args, dtype="float64", **kwargs)
+    assert info["converged"] and info["gauge"]["kind"] == "reference"
+    np.testing.assert_allclose(result, 3)
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+def test_absolute_observations_determine_level_without_an_extra_zero_pin(solver, grouped):
+    from scipy.sparse import csr_matrix
+
+    from field_constraints import QuadraticConstraints
+
+    # The grouped rows fix the same absolute level through their difference.
+    matrix = [[0, 1], [1, 1]] if grouped else [[0, 1]]
+    rows = QuadraticConstraints(
+        csr_matrix(matrix), targets=[0, 10] if grouped else [10], groups=[0, 0] if grouped else None
+    )
+    field, info = solver.solve_field(
+        np.zeros((1, 1, 2, 3)), np.ones((1, 1, 2)), constraints=rows, field_atol=0.01, dtype="float64"
+    )
+    assert info["converged"] and info["gauge"]["kind"] == "constraints"
+    np.testing.assert_allclose(field, 10, rtol=0, atol=info["field_error_bound"])
+
+
+def test_field_tolerance_controls_drift_across_weakly_observed_gap(solver):
+    n = 600
+    i = np.arange(n)
+    weights = np.where((i < 100) | (i >= 500), 1.0, 0.001).reshape(1, 1, n)
+    target = np.zeros((*weights.shape, 3))
+    target[..., 0] = weights == 1
+    gx = target[..., 0].ravel()
+    expected = np.r_[0, np.cumsum((gx[:-1] + gx[1:]) / 2)]
+    u = np.clip((i - 101) / 397.0, 0, 1)
+    initial = (expected + 10 * u**2 * (3 - 2 * u)).reshape(weights.shape)
+    kwargs = dict(initial=initial, dtype="float64")
+    _, ordinary = solver.solve_field(target, weights, **kwargs)
+    assert ordinary["converged"] and ordinary["iterations"] == 0
+    assert ordinary["convergence_criterion"] == "residual" and "field_error_bound" not in ordinary
+    field, rejected = solver.solve_field(target, weights, field_atol=0.01, maxiter=0, **kwargs)
+    assert not rejected["converged"] and rejected["field_error_bound"] >= np.max(abs(field - expected)) == 10
+    field, checked = solver.solve_field(target, weights, field_atol=0.01, **kwargs)
+    assert checked["converged"] and checked["iterations"] > 0
+    assert checked["convergence_criterion"] == "residual_and_field_error_bound"
+    assert np.max(abs(field.ravel() - expected)) <= checked["field_error_bound"] <= 0.01
+
+
+@pytest.mark.parametrize("dtype, anchor", [("float32", 1e8), ("float64", 1e16)])
+def test_field_tolerance_checks_output_flux_at_large_fixed_offset(solver, dtype, anchor):
+    # A quarter-turn cannot be represented on top of this fixed value.
+    shape = (1, 1, 2)
+    fixed = np.array([[[anchor, np.nan]]])
+    field, info = solver.solve_field(
+        np.broadcast_to([0.25, 0, 0], (*shape, 3)),
+        np.ones(shape),
+        fixed=fixed,
+        initial=np.full(shape, anchor),
+        field_atol=0.01,
+        dtype=dtype,
+    )
+    assert info["relative_residual"] == 0 and not info["converged"]
+    assert info["reason"] == "field_accuracy" and 0.25 <= info["field_error_bound"] < 0.250000001
+    np.testing.assert_array_equal(field, anchor)
+
+
+def test_field_bound_with_soft_ground_and_all_fixed(solver):
+    shape = (1, 1, 3)
+    target, weight = np.zeros((*shape, 3)), np.ones(shape)
+    for rw in (2.0, np.array([[[0.0, 2.0, 0.0]]])):
+        field, info = solver.solve_field(
+            target, weight, reference=np.full(shape, 3.0), reference_weight=rw, field_atol=0.01, maxiter=0
+        )
+        assert not info["converged"] and info["field_error_bound"] >= np.max(np.abs(field - 3))
+    _, info = solver.solve_field(target, weight, fixed=np.ones(shape), field_atol=0.01)
+    assert info["converged"] and info["field_error_bound"] == 0
+
+
+def test_rounding_away_row_sum_cannot_claim_an_absolute_gauge(solver):
+    from scipy.sparse import csr_matrix
+
+    from field_constraints import QuadraticConstraints
+
+    rows = QuadraticConstraints(csr_matrix([[1.0, -1.0 + 1e-8]]), targets=1)
+    with pytest.raises(ValueError, match="gauge is not representable"):
+        solver.solve_field(np.zeros((1, 1, 2, 3)), np.ones((1, 1, 2)), constraints=rows)
+
+
+def test_field_tolerance_scales_with_the_physical_residual_and_preserves_legacy_rows(solver):
+    from scipy.sparse import csr_matrix
+
+    from field_constraints import QuadraticConstraints
+
+    class LegacyRows(QuadraticConstraints):
+        def operator(self, device):
+            return super().operator(device)
+
+    target = np.zeros((1, 1, 2, 3))
+    target[..., 0] = 1
+    for scale in (1.0, 16.0):
+        weight = np.full((1, 1, 2), scale)
+        rows = LegacyRows(csr_matrix([[1.0, -1.0]]), weights=scale)
+        _, info = solver.solve_field(target, weight, constraints=rows, maxiter=0, field_atol=0.01)
+        assert info["field_residual_norm"] == scale
+        assert 1 <= info["field_error_bound"] < 1.000000001 and not info["converged"]
+
+
+@pytest.mark.parametrize("step", [1e-200, 1e200])
+def test_extreme_fp64_field_units_survive_cg_scalar_products(solver, step):
+    weights = np.ones((1, 1, 5))
+    target = np.broadcast_to([step, 0, 0], (*weights.shape, 3))
+    field, info = solver.solve_field(target, weights, dtype="float64")
+    assert info["converged"] and info["iterations"] == 4
+    np.testing.assert_allclose(field.ravel() / step, np.arange(5), rtol=1e-12)
+
+
+@pytest.mark.parametrize("kind, exact_error", [("edge", 1.0), ("centered", 1 / 3)])
+def test_intervals_reject_large_offset_false_zero_residual(solver, kind, exact_error):
+    from scipy.sparse import csr_matrix
+
+    from field_constraints import QuadraticConstraints
+
+    base = float(2**54)
+    target = np.zeros((1, 1, 2, 3))
+    if kind == "edge":
+        target[..., 0] = [2, 2 * base]
+        anchor, trial, rows = -base, 0.0, None
+    else:
+        rows = QuadraticConstraints(csr_matrix(np.eye(2)), targets=[1, 0], groups=[0, 0])
+        anchor = trial = base
+    _, receipt = solver.solve_field(
+        target,
+        np.ones((1, 1, 2)),
+        fixed=np.array([[[anchor, np.nan]]]),
+        initial=np.array([[[anchor, trial]]]),
+        constraints=rows,
+        maxiter=0,
+        rtol=1e-12,
+        field_atol=0.01,
+        dtype="float64",
+    )
+    assert receipt["field_residual_norm"] == 0 and receipt["field_error_bound"] >= exact_error
+    assert not receipt["converged"] and receipt["reason"] == "field_accuracy"
+
+
+@pytest.mark.parametrize("what", ["gradient", "spacing", "reference", "pair_weight", "grid_weight", "reference_weight"])
+def test_strict_fp32_check_uses_original_objective_before_narrowing(solver, what):
+    step = 2.0**-25
+    shape = (1, 1, 2)
+    gradient = np.broadcast_to([1.0, 0.0, 0.0], (*shape, 3)).copy()
+    weights = np.ones(shape)
+    args = {}
+    if what == "gradient":
+        gradient[..., 0] += step
+    elif what == "spacing":
+        args["spacing_xyz"] = [1 + step, 1, 1]
+    elif what == "reference":
+        gradient[:] = 0
+        args.update(reference=np.full(shape, 1 + step), reference_weight=1.0)
+    elif what == "pair_weight":
+        args.update(pairs=[[0, 1]], lam=1 + step)
+    elif what == "grid_weight":
+        weights[:] = 1 + step
+        args.update(pairs=[[0, 1]], lam=1.0)
+    else:
+        gradient[:] = 0
+        args.update(fixed=np.array([[[0.0, np.nan]]]), reference=np.ones(shape), reference_weight=1 + step)
+    field, ordinary = solver.solve_field(gradient, weights, **args)
+    strict_field, checked = solver.solve_field(gradient, weights, field_atol=1e-10, **args)
+    assert ordinary["converged"] and ordinary["convergence_criterion"] == "residual"
+    np.testing.assert_array_equal(strict_field, field)
+    assert not checked["converged"] and checked["reason"] == "field_accuracy"
+    assert checked["field_error_bound"] > checked["field_atol"] and checked["max_anchor_error"] == 0
+
+
+@pytest.mark.parametrize("all_fixed", [True, False])
+def test_strict_fp32_hard_values_are_exact_even_if_rounded_anchor_is_in_budget(solver, all_fixed):
+    fixed = [[[16777217, 16777217 if all_fixed else np.nan]]]
+    gradient, weights = np.zeros((1, 1, 2, 3)), np.ones((1, 1, 2))
+    field, checked = solver.solve_field(gradient, weights, fixed=fixed, field_atol=10)
+    assert field.flat[0] == 16777216
+    assert checked["max_anchor_error"] == 1 and checked["field_error_bound"] is None
+    assert checked["reason"] == "anchor_precision" and not checked["converged"]
+
+
+@pytest.mark.parametrize(
+    "fixed",
+    [
+        [[[2**53 + 1, np.nan]]],
+        np.array([[[2**53 + 1, 0]]], dtype=np.int64),
+        torch.tensor([[[2**53 + 1, 0]]], dtype=torch.int64),
+    ],
+)
+def test_strict_inputs_must_be_exactly_readable_in_binary64(solver, fixed):
+    shape = (1, 1, 2)
+    with pytest.raises(ValueError, match="declared fixed exactly in float64"):
+        solver.solve_field(np.zeros((*shape, 3)), np.ones(shape), fixed=fixed, dtype="float64", field_atol=1)
+    _, checked = solver.solve_field(
+        np.zeros((*shape, 3)), np.ones(shape), fixed=[[[2**53 + 2, np.nan]]], dtype="float64", field_atol=1
+    )
+    assert checked["max_anchor_error"] == 0

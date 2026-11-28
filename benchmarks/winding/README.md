@@ -72,6 +72,17 @@ pairs to their plan; the plan/audit binds the original AFV. The balanced split i
 validated against that AFV when supplied. Without a split, an `all` case checks
 selected IDs against the AFV database and reports reserved diagnostics as not
 evaluated. Missing human references are not replaced by predictions or fake labels.
+A reserved table also requires evidence about the candidate fit. Its sidecar can
+supply `fibre_fit` with an `audit` path relative to the sidecar, the file's
+`sha256`, and `ids_key` selecting `pair_fibre_ids`, `fibre_ids`, or the nodal whole-reference
+key `used_fibre_ids` in that audit.
+The audit records the contributing IDs, `production: false`, the AFV SHA-256
+and `split_assignment_sha256` (the validated split's semantic `manifest_sha256`).
+The evaluator checks that every contributing ID belongs to the case's training
+partition. For a production fit, a different split or a historical field lacking
+this provenance, the full-population tables remain available. The reserved
+tables are empty and the receipts explain why. An altered audit fails preflight.
+
 The case is supplied by the benchmark curator,
 independently of candidate scores. Changing its hashes/population creates a
 different case, not another result on the same benchmark.
@@ -100,7 +111,7 @@ preserving those identities; do not recreate a selection after seeing errors.
 The NPY must contain a numeric ZYX scalar volume. The JSON sidecar supplies
 `field_sha256`, `frame`, `origin_xyz`, positive `spacing_xyz`, `shape_zyx`,
 `voxel_um`, and `step`. Frame/units/calibration must match the case; no score-based rescaling or
-offset fitting occurs. Nonfinite values are allowed only outside explicit support.
+offset fitting occurs. Version 2 requires the candidate to declare its unit. Nonfinite values are allowed only outside explicit support.
 
 An optional `solver` receipt is respected: if present, `converged` must be true.
 If `pilot_gate_status` is present, it must be `PASS`. An absent solver receipt
@@ -115,6 +126,9 @@ of producers. Numerical success never certifies physical sheet identity.
   selection order; unavailable values remain NaN.
 - `SUMMARY.json` / `TABLES.md`: all-fibre and reserved tables, human separation,
   constant and 0.1-compressed controls, and independent interpolation checks.
+  Relative winding labels also produce a signed count and an ordering score.
+  Ordering uses the label direction as supplied and excludes tied labels;
+  magnitude accuracy remains comparable to historical tables.
 - `MANIFEST.json`: output-file hashes. Inputs are rehashed before success.
 
 ## Optional CT/winding pictures

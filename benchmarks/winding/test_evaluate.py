@@ -62,6 +62,18 @@ def case(tmp_path):
         field_sha256=sha256(field),
         solver={"converged": True},
     )
+    fit = tmp_path / "fit.json"
+    fit.write_text(
+        json.dumps(
+            dict(
+                afv_sha256=sha256(afv),
+                production=False,
+                split_assignment_sha256=split["manifest_sha256"],
+                fibre_ids=[1],
+            )
+        )
+    )
+    meta["fibre_fit"] = dict(audit=fit.name, sha256=sha256(fit), ids_key="fibre_ids")
     metadata = tmp_path / "field.npy.json"
     metadata.write_text(json.dumps(meta))
     from common import BINS
@@ -373,3 +385,54 @@ def test_numerical_benchmark_does_not_require_visual_archives(case):
     output = case["root"] / "run"
     assert json.loads((output / "SUMMARY.json").read_text())["status"] == "PASS_EVALUATED"
     assert not list(output.glob("*.png"))
+
+
+@pytest.mark.parametrize("reason", ["no_provenance", "production", "different_split", "overlap", "digest"])
+def test_reserved_evidence_is_checked_before_tables_are_written(case, reason):
+    meta = json.loads(case["metadata"].read_text())
+    fit = case["root"] / "fit.json"
+    audit = json.loads(fit.read_text())
+    if reason == "no_provenance":
+        meta.pop("fibre_fit")
+    elif reason == "production":
+        meta["production"] = True
+    elif reason == "digest":
+        meta["fibre_fit"]["sha256"] = "0" * 64
+    else:
+        if reason == "different_split":
+            audit["split_assignment_sha256"] = "0" * 64
+        else:
+            audit["fibre_ids"] = [1, 2, 3]
+        fit.write_text(json.dumps(audit))
+        meta["fibre_fit"]["sha256"] = sha256(fit)
+    case["metadata"].write_text(json.dumps(meta))
+    status = evaluator().main(arguments(case))
+    output = case["root"] / "run"
+    if reason == "digest":
+        assert status == 2 and not (output / "TABLES.md").exists()
+        return
+    assert status == 0
+    summary = json.loads((output / "SUMMARY.json").read_text())
+    preflight = json.loads((output / "PREFLIGHT.json").read_text())
+    assert preflight["reserved_selected"] is None
+    assert summary["population_authority"] == preflight["population_authority"]
+    assert (output / "TABLES.md").read_text().count("no reserved-population claim") == 3
+    assert all(row["reserved"] is None and row["all"][0]["selected"] == 3 for row in summary["methods"].values())
+
+
+@pytest.mark.parametrize("problem", ["reference_frame", "missing_unit"])
+def test_v2_rejects_unbound_units_or_contradictory_reference_frame(case, problem):
+    descriptor = json.loads(case["case"].read_text())
+    descriptor.update(schema="winding-benchmark-case-v2", population="all_and_reserved")
+    if problem == "reference_frame":
+        path = case["root"] / "human.json"
+        reference = json.loads(path.read_text())
+        reference["frame"] = "another-scroll/world"
+        path.write_text(json.dumps(reference))
+        descriptor["artifacts"]["human"]["sha256"] = sha256(path)
+    else:
+        meta = json.loads(case["metadata"].read_text())
+        del meta["voxel_um"]
+        case["metadata"].write_text(json.dumps(meta))
+    case["case"].write_text(json.dumps(descriptor))
+    assert evaluator().main(arguments(case)) == 2

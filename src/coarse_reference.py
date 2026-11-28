@@ -10,7 +10,18 @@ import numpy as np
 import torch
 from scipy.ndimage import affine_transform
 
-from field_solver import _FieldOperator, _norm, _scalar, solve_field
+from dataset_config import exact_positive, field_accuracy_options, field_bound_turns
+from field_accuracy import field_error_upper, outward_field_factor
+from field_solver import (
+    _constraint_operator,
+    _field_error_factor,
+    _FieldOperator,
+    _flux_residual_norm,
+    _norm,
+    _representable_scalar,
+    _scalar,
+    solve_field,
+)
 from physical_grid import sample_volume
 
 
@@ -23,7 +34,9 @@ def _array_hash(array):
     return hashlib.sha256(np.ascontiguousarray(array).view(np.uint8)).hexdigest()
 
 
-def load_external_reference(field_path, metadata_path, frame, origin, h, shape, sheet_step=None, *, voxel_um=None):
+def load_external_reference(
+    field_path, metadata_path, frame, origin, h, shape, sheet_step=None, *, voxel_um=None, exact_step=False
+):
     """Verify a sealed NPY/JSON pair before sampling; retain raw values and gauge."""
     meta = json.loads(Path(metadata_path).read_text())
     digest = _file_hash(field_path)
@@ -40,7 +53,9 @@ def load_external_reference(field_path, metadata_path, frame, origin, h, shape, 
         raise ValueError("external reference source solver is not converged")
     if meta.get("chart_local_potential"):
         raise ValueError("chart-local potential requires an explicit lifted reference, not scalar smoothing")
-    step = float(meta.get("step", 0))
+    step = exact_positive(meta.get("step", 0), "reference sheet_step") if exact_step else float(meta.get("step", 0))
+    if exact_step and sheet_step is not None and exact_positive(sheet_step, "sheet_step") != step:
+        raise ValueError("field_atol_turns requires exact external reference sheet_step agreement")
     if (
         not np.isfinite(step)
         or step <= 0
@@ -108,20 +123,28 @@ def load_external_reference(field_path, metadata_path, frame, origin, h, shape, 
     return field, meta, provenance
 
 
-def sample_reference(field, metadata, origin, spacing, shape, *, receipts=None, validate_only=False):
+def sample_reference(field, metadata, origin, spacing, shape, *, receipts=None, validate_only=False, dtype=np.float32):
     """Sample only supported positive-weight stencils, including fractional coarse nodes."""
     from physical_grid import point_stencils
 
     if metadata.get("support") is None:
         return sample_volume(
-            field, origin, spacing, shape, metadata["spacing_xyz"], metadata["origin_xyz"], order=1, receipts=receipts
+            field,
+            origin,
+            spacing,
+            shape,
+            metadata["spacing_xyz"],
+            metadata["origin_xyz"],
+            order=1,
+            receipts=receipts,
+            dtype=dtype,
         )
     path = Path(metadata["support"])
     if _file_hash(path) != metadata["support_sha256"]:
         raise ValueError("reference support changed after admission")
     support = np.load(path, mmap_mode="r", allow_pickle=False)
     count = int(np.prod(shape))
-    result = None if validate_only else np.empty(count, np.float32)
+    result = None if validate_only else np.empty(count, dtype)
     for start in range(0, count, 100_000):
         end = min(count, start + 100_000)
         indices = np.array(np.unravel_index(np.arange(start, end), shape)).T[:, ::-1]
@@ -133,6 +156,12 @@ def sample_reference(field, metadata, origin, spacing, shape, *, receipts=None, 
             raise ValueError("requested reference interpolation stencil is unsupported")
         if result is not None:
             values = field.ravel()[nodes]
+            if dtype == np.float64 and (
+                values.dtype.kind in "iu" and values.dtype.itemsize > 4 or values.dtype.itemsize > 8
+            ):
+                from field_accuracy import declared_float64
+
+                values = declared_float64(np.where(weights > 0, values, 0), "reference samples")
             result[start:end] = np.sum(np.where(weights > 0, values, 0) * weights, axis=1)
     if receipts is not None:
         receipts.append(
@@ -140,7 +169,7 @@ def sample_reference(field, metadata, origin, spacing, shape, *, receipts=None, 
                 method="support_checked_trilinear",
                 origin_xyz=list(origin),
                 spacing_xyz=list(spacing),
-                shape_zyx=list(shape),
+                shape_zyx=[int(n) for n in shape],
                 support_sha256=metadata["support_sha256"],
             )
         )
@@ -258,8 +287,8 @@ def _sample(field, source_h, shape, h):
     )
 
 
-def _faces(field):
-    fixed = np.full(field.shape, np.nan, np.float32)
+def _faces(field, *, dtype=np.float32):
+    fixed = np.full(field.shape, np.nan, dtype)
     for axis in range(3):
         for side in (0, -1):
             face = [slice(None)] * 3
@@ -309,6 +338,7 @@ def run_pilot_arrays(
     halo=16,
     sweeps=4,
     sheet_step=None,
+    field_atol_turns=None,
     lam=3.0,
     device="cpu",
     rtol=1e-5,
@@ -330,7 +360,17 @@ def run_pilot_arrays(
     """
     if np.iscomplexobj(target) or np.iscomplexobj(weights):
         raise ValueError("real target and weights required")
-    target, weights = np.asarray(target, np.float32), np.asarray(weights, np.float32)
+    if field_atol_turns is None:
+        target, weights = np.asarray(target, np.float32), np.asarray(weights, np.float32)
+    else:
+        from field_accuracy import declared_float64
+
+        # Binary32 target samples already widen exactly during the flux check.
+        if not (isinstance(target, np.ndarray) and target.dtype == np.float32):
+            target = declared_float64(target, "target")
+        weights = declared_float64(weights, "weights")
+        spacing = declared_float64(spacing, "spacing")
+        lam = _scalar(declared_float64(lam, "lam"), "lam")
     shape = weights.shape
     h, origin = np.broadcast_to(np.asarray(spacing, float), (3,)).copy(), np.asarray(origin_xyz, float)
     if (
@@ -363,12 +403,15 @@ def run_pilot_arrays(
             shape,
             sheet_step,
             voxel_um=(metadata or {}).get("voxel_um"),
+            exact_step=field_atol_turns is not None,
         )
         sheet_step = reference["step"]
     elif sheet_step is None:
         sheet_step = 1.0
     if not np.isfinite(sheet_step) or sheet_step <= 0:
         raise ValueError("sheet_step must be positive and fixed independently of agreement")
+    requested = {} if field_atol_turns is None else {"field_atol_turns": field_atol_turns}
+    accuracy = field_accuracy_options(requested, sheet_step)
     pairs = _pairs(pairs, shape)
     if constraints is not None and (constraints.matrix.shape[1] != int(np.prod(shape)) or external is None):
         raise ValueError("continuous pilot constraints require matching grid and an explicit shared reference")
@@ -415,6 +458,9 @@ def run_pilot_arrays(
         ],
         metric_domain="Owned cores excluding global outer faces; worst pairwise raw-overlap p95.",
     )
+    if accuracy:
+        receipt["configuration"]["field_atol_turns"] = field_atol_turns
+        receipt["configuration"]["field_accuracy_scope"] = "decoded assembled field on the global fixed-face equations"
     mono = assembled = coarse = None
     stage = "setup"
     meta = dict(metadata or {})
@@ -449,6 +495,7 @@ def run_pilot_arrays(
             },
             info,
             step=sheet_step,
+            pilot_candidate=info.get("kind") == "assembled_field_against_global_free_equations",
         )
         receipt["artifacts"][name] = dict(
             field=f"{name}.npy",
@@ -496,13 +543,16 @@ def run_pilot_arrays(
             samples = []
 
             def sample_external(hs, sh):
-                return sample_reference(external, refmeta, origin, hs, sh, receipts=samples)
+                return sample_reference(
+                    external, refmeta, origin, hs, sh, receipts=samples, dtype=np.float64 if accuracy else np.float32
+                )
 
             coarse, base = sample_external(ch, cshape), sample_external(h, shape)
             receipt["coarse_grid"].update(kind="external_resampled_reference", sample_receipts=samples)
             info = dict(
                 converged=True,
                 kind="external_resampled_reference",
+                dtype=coarse.dtype.name,
                 iterations=None,
                 relative_residual=None,
                 gauge=dict(kind="inherited", source=refmeta["solver"].get("gauge")),
@@ -516,7 +566,10 @@ def run_pilot_arrays(
             constraint_pairs=len(cp) if external is None else None,
             pair_remapping=counts if external is None else None,
         )
-        mono, info = solve("monolithic", target, weights, pairs, h, _faces(base), base, local_constraints=constraints)
+        face_dtype = np.float64 if accuracy else np.float32
+        mono, info = solve(
+            "monolithic", target, weights, pairs, h, _faces(base, dtype=face_dtype), base, local_constraints=constraints
+        )
         store(
             "monolithic",
             mono,
@@ -524,17 +577,40 @@ def run_pilot_arrays(
             constraint_pairs=len(pairs),
             boundary_problem="coarse_outer_faces_refinement_control",
         )
-        global_op = _FieldOperator(torch.from_numpy(weights), torch.from_numpy(pairs), lam)
-        global_rhs = global_op.rhs(torch.from_numpy(target), h)
-        continuous_op = None if constraints is None else constraints.operator("cpu")
-        if continuous_op is not None:
-            global_rhs += continuous_op.rhs().reshape(shape)
+        effective_lam = _representable_scalar(lam, "lam", torch.float32) if len(pairs) and not accuracy else lam
+        global_op = _FieldOperator(torch.from_numpy(weights), torch.from_numpy(pairs), effective_lam)
         interior = (slice(1, -1),) * 3
-        boundary = torch.from_numpy(np.nan_to_num(_faces(base), nan=0.0))
-        boundary_term = global_op.matvec(boundary)
-        if continuous_op is not None:
-            boundary_term += continuous_op.matvec(boundary)
-        residual_scale = _norm((global_rhs - boundary_term)[interior]) or 1.0
+        boundary = torch.from_numpy(np.nan_to_num(_faces(base, dtype=face_dtype), nan=0.0))
+        if accuracy:
+            fixed_mask = torch.ones(shape, dtype=torch.bool)
+            fixed_mask[interior] = False
+            fixed_values = boundary[fixed_mask]
+            strict_target = torch.from_numpy(target)
+            strict_extra = (
+                None if constraints is None else _constraint_operator(constraints, torch.device("cpu"), torch.float64)
+            )
+            min_edge = min(float(weights.min()), *(float(w.min()) for _, _, w in global_op.edges if w.numel()))
+            if min_edge <= 0:
+                raise ValueError("field_atol_turns requires positive representable grid edge weights")
+            factor = outward_field_factor(
+                _field_error_factor(shape, int((~fixed_mask).sum()), min_edge, has_fixed=True)
+            )
+            if not np.isfinite(factor):
+                raise ValueError("field_atol_turns path bound is not representable")
+            residual_scale = (
+                _flux_residual_norm(
+                    global_op, strict_target, h, boundary, fixed_mask, constraints=constraints, extra=strict_extra
+                )
+                or 1.0
+            )
+        else:
+            global_rhs = global_op.rhs(torch.from_numpy(target), h)
+            continuous_op = None if constraints is None else constraints.operator("cpu")
+            boundary_term = global_op.matvec(boundary)
+            if continuous_op is not None:
+                global_rhs += continuous_op.rhs().reshape(shape)
+                boundary_term += continuous_op.matvec(boundary)
+            residual_scale = _norm((global_rhs - boundary_term)[interior]) or 1.0
         del boundary
         ownership = np.full(shape, -1, np.int8)
         for tile in tiles:
@@ -552,7 +628,7 @@ def run_pilot_arrays(
                 bounds = np.array(tile["bounds_zyx"])
                 sl = _slices(bounds)
                 ps, fibre_ref, fibre_weight, tile["pairs"] = tile_fibre_terms(pairs, shape, bounds, previous, lam)
-                fixed = _faces(previous[sl])
+                fixed = _faces(previous[sl], dtype=face_dtype)
                 for axis in range(3):
                     for side, touches in ((0, bounds[axis, 0] == 0), (-1, bounds[axis, 1] == shape[axis])):
                         if touches:
@@ -595,16 +671,64 @@ def run_pilot_arrays(
                 core, low = np.array(tile["core_bounds_zyx"]), np.array(tile["bounds_zyx"])[:, 0]
                 assembled[_slices(core)] = field[_slices(core - low[:, None])]
             metrics = measure_pass(mono, assembled, fields, tiles, sheet_step)
-            residual = global_op.matvec(torch.from_numpy(assembled)) - global_rhs
-            if continuous_op is not None:
-                residual += continuous_op.matvec(torch.from_numpy(assembled))
-            metrics["global_residual_norm"] = _norm(residual[interior])
-            metrics["global_relative_residual"] = metrics["global_residual_norm"] / residual_scale
-            del residual
-            receipt["passes"].append(dict(sweep=sweep, **metrics))
+            decoded = torch.from_numpy(assembled)
+            if accuracy:
+                norm, upper = _flux_residual_norm(
+                    global_op,
+                    strict_target,
+                    h,
+                    decoded,
+                    fixed_mask,
+                    constraints=constraints,
+                    extra=strict_extra,
+                    nodal_weights=weights,
+                    roundoff=True,
+                )
+            else:
+                residual = global_op.matvec(decoded) - global_rhs
+                if continuous_op is not None:
+                    residual += continuous_op.matvec(decoded)
+                norm = _norm(residual[interior])
+                del residual
+            if not np.isfinite(norm) or not np.isfinite(residual_scale) or not np.isfinite(norm / residual_scale):
+                raise ValueError("nonfinite assembled global residual")
+            metrics["global_residual_norm"] = norm
+            metrics["global_relative_residual"] = norm / residual_scale
+            local_converged = all(i["converged"] for i in infos)
+            receipt["global_residual_converged"] = bool(metrics["global_relative_residual"] <= rtol)
             assembly_info = dict(
-                converged=all(i["converged"] for i in infos), kind="assembly_of_converged_tiles_not_a_global_solve"
+                converged=receipt["global_residual_converged"],
+                local_solves_converged=local_converged,
+                relative_residual=metrics["global_relative_residual"],
+                rtol=float(rtol),
+                kind="assembled_field_against_global_free_equations",
             )
+            if accuracy:
+                max_anchor_error = float((decoded[fixed_mask].double() - fixed_values.double()).abs().max())
+                valid_faces = max_anchor_error == 0.0
+                bound = field_error_upper(factor, upper)
+                turns = field_bound_turns(bound, sheet_step)
+                accepted = valid_faces and np.isfinite(bound) and bound <= accuracy["field_atol"]
+                metrics.update(
+                    global_field_error_bound_turns=turns if valid_faces else None,
+                    global_field_accuracy_converged=bool(accepted),
+                )
+                assembly_info.update(
+                    convergence_criterion="residual_and_field_error_bound",
+                    field_atol=accuracy["field_atol"],
+                    field_atol_turns=field_atol_turns,
+                    field_residual_norm=norm,
+                    field_residual_upper=float(upper) if np.isfinite(upper) else None,
+                    field_error_bound=float(bound) if valid_faces and np.isfinite(bound) else None,
+                    field_error_bound_turns=metrics["global_field_error_bound_turns"],
+                    field_accuracy_converged=bool(accepted),
+                    max_anchor_error=max_anchor_error,
+                    converged=bool(assembly_info["converged"] and accepted),
+                )
+                if not valid_faces:
+                    assembly_info["reason"] = "anchor_precision"
+            receipt["global_converged"] = assembly_info["converged"]
+            receipt["passes"].append(dict(sweep=sweep, **metrics))
             store(
                 f"assembled_sweep_{sweep}",
                 assembled,
@@ -619,6 +743,8 @@ def run_pilot_arrays(
             mono_p95_below_0_1=metrics["mono_p95_sheets"] < 0.1,
             raw_overlap_p95_below_0_25=metrics["raw_overlap_p95_sheets"] < 0.25,
         )
+        if accuracy:
+            receipt["gates"]["global_residual_and_field_accuracy"] = receipt["global_converged"]
         receipt["status"] = "PASS" if all(receipt["gates"].values()) else "FAIL"
         store(
             "assembled",
@@ -724,6 +850,11 @@ def main(argv=None):
     parser.add_argument("--origin", nargs=3, type=float)
     parser.add_argument("--size", nargs=3, type=float)
     parser.add_argument("--step", type=float)
+    parser.add_argument(
+        "--field-atol-turns",
+        type=float,
+        help="maximum algebraic field error of the assembled grid, in turns; overrides solver.field_atol_turns",
+    )
     parser.add_argument("--device")
     parser.add_argument("--afv")
     parser.add_argument("--sweeps", type=int)
@@ -792,6 +923,9 @@ def main(argv=None):
             rtol=dataset.get("solver", {}).get("rtol", 1e-5),
             maxiter=dataset.get("solver", {}).get("maxiter", 4000),
             sheet_step=args.sheet_step if args.sheet_step is not None else dataset["sheet_step"],
+            field_atol_turns=args.field_atol_turns
+            if args.field_atol_turns is not None
+            else dataset.get("solver", {}).get("field_atol_turns"),
             device=args.device or dataset.get("solver", {}).get("device", "cpu"),
             output=args.output,
             metadata=meta,

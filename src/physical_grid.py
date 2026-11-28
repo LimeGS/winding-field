@@ -4,7 +4,23 @@ import hashlib
 import itertools
 
 import numpy as np
-from scipy.ndimage import affine_transform
+from scipy.ndimage import map_coordinates
+
+
+def _node_indices(points, origin, spacing):
+    """Recognize canonical world coordinates exactly, without admitting adjacent floats."""
+    with np.errstate(invalid="ignore", over="ignore"):
+        grid = (points - origin) / spacing
+        nearest = np.rint(grid)
+        world_node = origin + nearest * spacing
+        at_node = points == world_node
+        # If division erases an actual displacement, retain which side of the node it lies on.
+        neighboring = (grid == nearest) & ~at_node
+        result = np.where(at_node, nearest, grid)
+        if neighboring.any():
+            toward = np.where(points < world_node, -np.inf, np.inf)
+            np.nextafter(nearest, toward, out=result, where=neighboring)
+        return result
 
 
 def point_stencils(xyz, origin_xyz, spacing_xyz, shape_zyx, support=None):
@@ -31,7 +47,7 @@ def point_stencils(xyz, origin_xyz, spacing_xyz, shape_zyx, support=None):
         raise ValueError("invalid physical XYZ grid/stencil input")
     if support is not None and (support.shape != tuple(shape) or support.dtype.kind != "b"):
         raise ValueError("support must be a matching boolean array")
-    grid = (xyz - origin) / h
+    grid = _node_indices(xyz, origin, h)
     last = shape[::-1] - 1
     valid = np.isfinite(grid).all(1) & (xyz >= origin).all(1) & (xyz <= origin + last * h).all(1)
     # Validate physical bounds first: division can round an exact boundary past the last node.
@@ -77,9 +93,8 @@ def grid_shape(lo_xyz, hi_xyz, spacing_xyz, shape_zyx=None):
     return tuple(int(v) for v in np.ceil(extent)[::-1])
 
 
-def sample_volume(
-    volume, origin_xyz, spacing_xyz, shape_zyx, source_spacing_xyz, source_origin_xyz=(0, 0, 0), order=1, receipts=None
-):
+def _source_crop(volume, origin_xyz, spacing_xyz, shape_zyx, source_spacing_xyz, source_origin_xyz, receipts):
+    """Read the enclosing native crop and return fractional crop indices per destination axis (ZYX)."""
     origin, spacing, src_spacing, src_origin = (
         np.asarray(a, float) for a in (origin_xyz, spacing_xyz, source_spacing_xyz, source_origin_xyz)
     )
@@ -91,38 +106,79 @@ def sample_volume(
         or (src_spacing <= 0).any()
     ):
         raise ValueError("invalid physical grid")
-    shape = np.asarray(shape_zyx, int)
-    if shape.shape != (3,) or (shape < 1).any():
+    shape = np.asarray(shape_zyx)
+    if shape.shape != (3,) or shape.dtype.kind not in "iu" or (shape < 1).any():
         raise ValueError("invalid ZYX shape")
-    first = ((origin - src_origin) / src_spacing)[::-1]
-    ratio = (spacing / src_spacing)[::-1]
-    last = first + (shape - 1) * ratio
-    lo = np.floor(first).astype(int)
-    hi = np.ceil(last).astype(int) + 1
-    if (lo < 0).any() or (hi > volume.shape).any():
-        raise ValueError("requested grid extends outside source support")
-    crop = np.asarray(volume[tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))])
+    axes = []
+    for i, length in enumerate(shape):
+        a = 2 - i
+        points = origin[a] + np.arange(length) * spacing[a]
+        high = src_origin[a] + (volume.shape[i] - 1) * src_spacing[a]
+        if not np.isfinite(points).all() or points[0] < src_origin[a] or points[-1] > high:
+            raise ValueError("requested grid extends outside source support")
+        axes.append(np.clip(_node_indices(points, src_origin[a], src_spacing[a]), 0, volume.shape[i] - 1))
+    lo = np.array([int(np.floor(axis[0])) for axis in axes])
+    hi = [int(np.ceil(axis[-1])) + 1 for axis in axes]
+    crop = _read_crop(volume, lo, hi, src_spacing, receipts)
+    return crop, tuple(axis - a for axis, a in zip(axes, lo)), lo
+
+
+def _read_crop(volume, lo, hi, src_spacing, receipts):
+    crop = np.asarray(volume[tuple(slice(int(a), b) for a, b in zip(lo, hi))])
     if receipts is not None:
+        digest = hashlib.sha256()
+        for plane in crop:
+            digest.update(np.ascontiguousarray(plane))
         receipts.append(
             dict(
                 source_shape_zyx=list(volume.shape),
                 crop_lo_zyx=lo.tolist(),
-                crop_hi_zyx=hi.tolist(),
+                crop_hi_zyx=[int(b) for b in hi],
                 source_spacing_xyz=src_spacing.tolist(),
                 dtype=str(crop.dtype),
-                crop_sha256=hashlib.sha256(crop.tobytes()).hexdigest(),
+                crop_sha256=digest.hexdigest(),
             )
         )
-    result = affine_transform(
-        crop.astype(np.float32),
-        np.diag(ratio),
-        offset=first - lo,
-        output_shape=tuple(shape),
-        order=order,
-        mode="constant",
-        cval=np.nan,
-        prefilter=False,
+    return crop
+
+
+def _sample_axes(crop, axes, order, dtype=np.float32):
+    shape = tuple(len(a) for a in axes)
+    if dtype == np.float64 and (crop.dtype.kind in "iu" and crop.dtype.itemsize > 4 or crop.dtype.itemsize > 8):
+        from field_accuracy import declared_float64
+
+        crop = declared_float64(crop, "reference samples")
+    if order in (0, 1) and all(np.all(axis == np.rint(axis)) for axis in axes):
+        return crop[np.ix_(*(axis.astype(np.intp) for axis in axes))].astype(dtype, copy=False)
+    if crop.dtype.kind == "f" and crop.dtype.itemsize not in (4, 8):
+        crop = crop.astype(dtype)  # ndimage does not accept float16 or longdouble.
+    # A single plane of coordinates bounds temporary memory and preserves corrected node positions.
+    coords = np.empty((3, *shape[1:]), float)
+    coords[1] = axes[1][:, None]
+    coords[2] = axes[2][None, :]
+    result = np.empty(shape, dtype)
+    for z, value in enumerate(axes[0]):
+        coords[0].fill(value)
+        map_coordinates(crop, coords, output=result[z], order=order, mode="constant", cval=np.nan, prefilter=False)
+    return result
+
+
+def sample_volume(
+    volume,
+    origin_xyz,
+    spacing_xyz,
+    shape_zyx,
+    source_spacing_xyz,
+    source_origin_xyz=(0, 0, 0),
+    order=1,
+    receipts=None,
+    *,
+    dtype=np.float32,
+):
+    crop, axes, _ = _source_crop(
+        volume, origin_xyz, spacing_xyz, shape_zyx, source_spacing_xyz, source_origin_xyz, receipts
     )
+    result = _sample_axes(crop, axes, order, dtype)
     if not np.isfinite(result).all():
         raise ValueError("nonfinite sampled volume")
     return result

@@ -38,4 +38,13 @@ def WithinBudget (p : Problem) (x : QField) (limit : Budget) : Prop :=
       ((x.den : Int) * x.den) * objectiveNumerator p y) ≤
       (limit.num : Int) * (((x.den : Int) * x.den) * ((y.den : Int) * y.den))
 
+/-- The absolute soft observation determines the offset; both nodes remain free. -/
+def absoluteProblem : Problem :=
+  ⟨List.range 2, [⟨1, fun i => if i = 0 then -1 else 1, 0⟩,
+                  ⟨1, fun i => if i = 1 then 1 else 0, 2⟩],
+    fun _ => true, ⟨fun _ => 0, 1, by decide⟩⟩
+
+def zeroFlux : Witness := ⟨fun _ => 0, 1, by decide⟩
+def zeroBudget : Budget := ⟨0, 1, by decide⟩
+
 end AnchoredSolutions

@@ -13,14 +13,14 @@ PROJECT = Path(__file__).resolve().parents[1]
 FIXTURE = Path(__file__).with_name("fixtures") / "AnchoredSolutions.lean"
 
 
-def solve_anchored(anchor, weight):
+def solve_observations(anchor, weight, edge_target=1):
     shape = (1, 1, 2)
     gradient = np.zeros((*shape, 3))
-    gradient[..., 0] = 1
+    gradient[..., 0] = edge_target
     field, status = solve_field(
         gradient,
         np.ones(shape),
-        fixed=np.array([anchor, np.nan]).reshape(shape),
+        fixed=None if anchor is None else np.array([anchor, np.nan]).reshape(shape),
         constraints=QuadraticConstraints(csr_matrix([[0, 1]]), weights=weight, targets=2),
         dtype="float64",
         device="cpu",
@@ -39,9 +39,10 @@ def saved_words(path, field):
 
 
 def test_saved_binary64_fields_satisfy_independent_anchored_objectives(tmp_path):
-    exact = saved_words(tmp_path / "exact.npy", solve_anchored(anchor=1, weight=1))
+    exact = saved_words(tmp_path / "exact.npy", solve_observations(anchor=1, weight=1))
+    absolute = saved_words(tmp_path / "absolute.npy", solve_observations(anchor=None, weight=1, edge_target=0))
     rounded_path = tmp_path / "rounded.npy"
-    rounded = saved_words(rounded_path, solve_anchored(anchor=0, weight=2))
+    rounded = saved_words(rounded_path, solve_observations(anchor=0, weight=2))
     displaced_field = np.load(rounded_path, allow_pickle=False)
     displaced_field[0, 0, 1] += 1
     displaced = saved_words(tmp_path / "displaced.npy", displaced_field)
@@ -52,11 +53,17 @@ open AnchoredSolutions WindingPilot.Optimality WindingPilot.DualBound
 def exactCandidate := {exact}
 def roundedCandidate := {rounded}
 def displacedCandidate := {displaced}
+def absoluteCandidate := {absolute}
+
+example : WithinBudget absoluteProblem absoluteCandidate zeroBudget :=
+  (acceptsVolume_sound 1 1 2 absoluteProblem absoluteCandidate zeroFlux zeroBudget (by decide)).2.2
+example : acceptsVolume 1 1 2 {{absoluteProblem with nodes := []}} absoluteCandidate zeroFlux zeroBudget = false := by decide
+example : acceptsVolume 1 1 2 {{absoluteProblem with nodes := [0, 0]}} absoluteCandidate zeroFlux zeroBudget = false := by decide
 
 example : Feasible (problem 1 1) exactCandidate ∧ ∀ y : QField, Feasible (problem 1 1) y →
     ((y.den : Int) * y.den) * objectiveNumerator (problem 1 1) exactCandidate ≤
       ((exactCandidate.den : Int) * exactCandidate.den) * objectiveNumerator (problem 1 1) y :=
-  check_certifies_global_minimum (problem 1 1) exactCandidate (by decide)
+  (checkVolume_sound 1 1 2 (problem 1 1) exactCandidate (by decide)).2.2
 example : WithinBudget (problem 0 2) roundedCandidate budget :=
   accepts_sound (problem 0 2) roundedCandidate witness budget (by decide)
 example : accepts (problem 0 2) displacedCandidate witness budget = false := by decide

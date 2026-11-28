@@ -179,7 +179,10 @@ def test_tampering_aborts_scoring_without_a_result(scoring_case, tampered):
     extra = args.output / "extra.npy"
     np.save(extra, np.zeros((3, 3, 5), np.float32))
     extra_meta = args.output / "extra.npy.json"
-    extra_meta.write_bytes((args.output / "candidate.npy.json").read_bytes())
+    from patch_check import sha256
+
+    meta = json.loads((args.output / "candidate.npy.json").read_text())
+    extra_meta.write_text(json.dumps(dict(meta, field_sha256=sha256(extra))))
     seal_extra_global(args.output, extra)
     paths = {
         "labels": args.labels,
@@ -300,3 +303,80 @@ def test_prediction_seals_real_solver_artifacts_without_opening_labels(paris_inp
     assert failure.value.returncode == 17
     assert not (args.output / "PREDICTIONS_SEALED.json").exists()
     assert not (args.output / "group0_candidate.npy").exists()
+
+
+@pytest.mark.parametrize("fault", ["step", "frame", "unit", "failed", "mask", "changed_mask"])
+def test_secondary_must_agree_with_primary_calibration_and_support(scoring_case, fault):
+    from patch_check import sha256
+    from sealed_predict import score, seal_extra_global
+
+    args = scoring_case
+    primary = args.output / "PREDICTIONS_SEALED.json"
+    data = json.loads(primary.read_text())
+    candidate = args.output / "candidate.npy"
+    side = args.output / "candidate.npy.json"
+    meta = json.loads(side.read_text())
+    if fault == "unit":
+        for kind in ("candidate", "baseline"):
+            sidecar = args.output / (kind + ".npy.json")
+            sidecar.write_text(json.dumps(dict(json.loads(sidecar.read_text()), voxel_um=9.6)))
+            data["artifacts"][0][kind + "_metadata_sha256"] = sha256(sidecar)
+    data["config"] = dict(frame=meta["frame"], global_step=meta["step"])
+    primary.write_text(json.dumps(data))
+    extra = args.output / "secondary.npy"
+    np.save(extra, np.load(candidate) * (0.1 if fault == "step" else 1))
+    meta["field_sha256"] = sha256(extra)
+    if fault == "step":
+        meta["step"] *= 0.1
+    elif fault == "frame":
+        meta["frame"] = "other/world"
+    elif fault == "failed":
+        meta["solver"]["converged"] = False
+    elif fault in ("mask", "changed_mask"):
+        mask = args.output / "mask.npy"
+        np.save(mask, np.zeros(meta["shape_zyx"], bool))
+        meta.update(support=mask.name, support_sha256=sha256(mask))
+    (args.output / "secondary.npy.json").write_text(json.dumps(meta))
+    seal_extra_global(args.output, extra)
+    if fault == "changed_mask":
+        np.save(mask, np.ones(meta["shape_zyx"], bool))
+    if fault == "mask":
+        score(args)
+        result = json.loads((args.output / "test_results.json").read_text())
+        assert result["methods"]["whole_coarse_secondary"]["summary"]["covered"] == 0
+        return
+    with pytest.raises(ValueError):
+        score(args)
+    assert not (args.output / "test_results.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["nan", "mask"])
+def test_constant_control_keeps_the_candidate_coverage(scoring_case, kind):
+    from patch_check import sha256
+    from sealed_predict import score
+
+    args = scoring_case
+    candidate = args.output / "candidate.npy"
+    side = args.output / "candidate.npy.json"
+    seal = args.output / "PREDICTIONS_SEALED.json"
+    frozen = json.loads(seal.read_text())
+    meta = json.loads(side.read_text())
+    if kind == "nan":
+        values = np.load(candidate)
+        values[1, 1, 2] = np.nan
+        np.save(candidate, values)
+        meta["field_sha256"] = sha256(candidate)
+        frozen["artifacts"][0]["candidate_sha256"] = meta["field_sha256"]
+    else:
+        support = args.output / "support.npy"
+        mask = np.ones(meta["shape_zyx"], bool)
+        mask[1, 1, 2] = False
+        np.save(support, mask)
+        meta.update(support=support.name, support_sha256=sha256(support))
+    side.write_text(json.dumps(meta))
+    frozen["artifacts"][0]["candidate_metadata_sha256"] = sha256(side)
+    seal.write_text(json.dumps(frozen))
+    score(args)
+    methods = json.loads((args.output / "test_results.json").read_text())["methods"]
+    assert methods["baseline"]["summary"]["covered"] == 1
+    assert methods["candidate"]["summary"]["covered"] == methods["constant_control"]["summary"]["covered"] == 0

@@ -183,4 +183,6 @@ python benchmarks/winding/schwarz_trace_holdout.py --prepared "$PREPARED" --outp
 
 The surface reference must use the same world frame and CT metadata checksum as the prepared data. Set its signed wrap levels and phase anchor independently of the two predictions. Each sample records a physical XYZ position, unit normal and measured half-gap. The summary retains uncovered samples in the all-sample coverage and half-gap rates. Automatically traced curves evaluate consistency with a predictor that also informed the solve. A physical sheet-identity result requires independent annotations.
 
+For the Paris4 CT case, [paris4_trace_case.py](paris4_trace_case.py) prepares the acquired CT crop, freezes the independent trace selection in its native frame, and scores the same supported level crossings across all configurations. Each command accepts a new output path.
+
 The optional end-to-end surface control runs the actual CLI solve and merge on a volume with known planes. With the CLI on the same import path, run `python -m pytest -q benchmarks/winding/cli_surface_check.py`. The core-only suite exercises the independent distances, coverage and gauge calculations separately.

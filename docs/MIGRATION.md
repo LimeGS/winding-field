@@ -33,6 +33,16 @@ preserve their original interfaces.
 | `paris_solve.working_shape` | `physical_grid.grid_shape(lo_xyz, hi_xyz, np.broadcast_to(spacing, (3,)))` preserves scalar or XYZ spacing. |
 | `paris_solve.load_pairs` | `records, collections, exclusions = paris_pair_check.load_pair_records(path, zlo, zhi, max_dw=max_dw)`. The old interface returned just a list of `(a_xyz, b_xyz, dw, collection_id)` tuples and the collections. Read those named fields from each record and convert the endpoints to arrays if needed. |
 
+## Stored fibre constraints and the field level
+
+If an older constraint archive supplies the only evidence for the field level,
+tiny nonzero row sums can make the gauge ambiguous. An earlier run could have
+fixed node zero in that case. The solver now reports an error. For observations
+intended to be purely relative, regenerate the rows from the original fibre
+coordinates with the current pair or consensus constructor. The resulting
+constraint digest can change. If the absolute observation was intentional,
+check its conditioning and units or supply an independently justified anchor.
+
 ## Resuming a block checkpoint
 
 Use the original pinned revision and runtime to preserve an in-flight run

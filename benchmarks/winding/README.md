@@ -113,10 +113,10 @@ preserving those identities; do not recreate a selection after seeing errors.
 
 ## Candidate contract
 
-Supply a real ZYX scalar NPY with at least three nodes per axis. Use
-FP32 or FP64 for floating-point candidates. Integer fields are converted to
-FP64 before scoring. The dtype check at preflight also accepts FP16, which
-SciPy's scoring interpolator rejects. The JSON sidecar supplies
+Supply a real ZYX scalar NPY with at least three nodes per axis. The evaluator
+scores FP32 and FP64 directly. It promotes stored FP16 values exactly to FP32
+before interpolation and converts integer fields to FP64. Preflight records
+both the stored and interpolation dtypes. The JSON sidecar supplies
 `field_sha256`, `frame`, `origin_xyz`, positive `spacing_xyz`, `shape_zyx`,
 `voxel_um`, and `step`. Frame/units/calibration must match the case; no score-based rescaling or
 offset fitting occurs. Version 2 requires the candidate to declare its unit. Nonfinite values are allowed only outside explicit support.
@@ -206,17 +206,21 @@ python benchmarks/winding/compare_schwarz_tiles.py --prepared "$PREPARED" --outp
 python benchmarks/winding/schwarz_trace_holdout.py --prepared "$PREPARED" --output holdout-results --count 6 --seed 17
 ```
 
-The route report's numerical gate requires coverage of at least 99% of
-expected nodes, a phase-aligned p95 absolute error of at most 0.01 turns,
-and a relative global free-node residual of at most 0.01. Its residual
-calculation requires a fully stored field and a positive reference RHS norm
-to pass. It shifts the field to match the reference anchor for the residual
-and subtracts the median difference on common covered nodes for the p95
-error. A constant offset can therefore pass all three thresholds. Use the
-reported raw RMSE and reference pin error when absolute field levels matter.
-Read `comparison.json` and check `pass_numerical` for each route. The driver
-can exit successfully after recording a failed criterion. A sweep budget or
-small tile seam alone cannot establish agreement with the global equations.
+Both drivers accept `--require shape` or `--require absolute`. An explicit
+requirement returns a nonzero exit status if any requested Schwarz sweep budget
+or the merged tile field fails. The default records the shape comparison for
+exploratory runs. Read the selected mode in `comparison.json` under `criteria`
+and each route's `criterion` and `pass_numerical`.
+
+Both modes require coverage of at least 99% of expected nodes and a relative
+free-node residual of at most 0.01. The residual uses every stored fine voxel
+and requires a positive norm for the reference RHS after eliminating the pin.
+
+| Mode | Field-level check on covered expected nodes | Values used for the residual |
+| --- | --- | --- |
+| `shape` | Subtract the median difference to the reference and require p95 absolute error ≤ 0.01 turns. A constant offset passes this comparison. | Shift the entire field to the reference pin. |
+| `absolute` | Require maximum absolute error ≤ 0.01 turns and raw pin error magnitude ≤ 0.01 turns. The pin check also applies when the pin lies outside the expected observations. | Keep the stored free-node values and substitute the prescribed pin. |
+
 For exact claims about a saved field, use an
 [independent certificate](../../lean-verification/README.md#certify-a-saved-field-against-independent-observations).
 

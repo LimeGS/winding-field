@@ -1,8 +1,10 @@
 """Physical sample constraints, eliminated segment means, exact tile restriction."""
 
 import hashlib
+import math
 import warnings
 from copy import copy
+from itertools import chain
 
 import numpy as np
 import torch
@@ -10,8 +12,8 @@ from numpy.typing import ArrayLike, NDArray
 from scipy.optimize import brentq
 from scipy.sparse import coo_matrix, csr_matrix, vstack
 
-from field_accuracy import field_error_upper, outward_field_factor
-from physical_grid import point_stencils
+from field_accuracy import _require_gradual_underflow, declared_float64, field_error_upper, outward_field_factor
+from physical_grid import check_pair_resolution, constraint_stencils
 
 
 def checked_integers(value: ArrayLike) -> NDArray[np.int64]:
@@ -49,18 +51,115 @@ def _constant_witnesses(response, magnitude, error, weights, group_ids, group_co
     return response, magnitude, error, plain, first[different], second[different]
 
 
+def _coalesce_slots(rows, nodes, values):
+    """Fold each repeated (row, node) into its first slot without losing an exact coefficient."""
+    order = np.lexsort((nodes, rows))
+    repeats = (rows[order[1:]] == rows[order[:-1]]) & (nodes[order[1:]] == nodes[order[:-1]])
+    if not repeats.any():
+        return values
+    starts = np.r_[0, 1 + np.flatnonzero(~repeats)]
+    counts = np.diff(np.r_[starts, len(order)])
+    starts, counts = starts[counts > 1], counts[counts > 1]
+    merged = values.copy()
+    merged[order[1:][repeats]] = 0
+    # Two slots cover overlapping trilinear endpoints. FastTwoSum gives the
+    # exact rounding remainder when |a| >= |b|, in a single vectorized pass.
+    pairs = starts[counts == 2]
+    x, y = values[order[pairs]], values[order[pairs + 1]]
+    swap = abs(x) < abs(y)
+    a, b = np.where(swap, y, x), np.where(swap, x, y)
+    with np.errstate(over="ignore", invalid="ignore"):
+        total = a + b
+        if not np.isfinite(total).all() or np.any(b - (total - a) != 0):
+            raise ValueError("repeated constraint coefficients do not sum exactly to a float64")
+    merged[order[pairs]] = total
+    # A large intermediate can lose a term even when the final coefficient
+    # is exactly representable. Keep the low parts until all slots are added.
+    for start, count in zip(starts[counts > 2], counts[counts > 2]):
+        group = values[order[start : start + count]]
+        try:
+            total = math.fsum(group)
+            if math.fsum(chain(group, [-total])) != 0:
+                raise ValueError("repeated constraint coefficients do not sum exactly to a float64")
+        except OverflowError as exc:
+            raise ValueError("repeated constraint coefficients exceed float64 range") from exc
+        merged[order[start]] = total
+    return merged
+
+
+def _row_statistics(matrix, precision=np.float64):
+    response = np.asarray(matrix.sum(axis=1)).ravel()
+    magnitude = np.asarray(abs(matrix).sum(axis=1)).ravel()
+    error = (np.diff(matrix.indptr) + 2) * np.finfo(precision).eps * magnitude
+    return response, magnitude, error
+
+
+def _constant_gauge(batches, weights, groups, group_count, precision):
+    """Resolve an absolute witness, or establish exact shift invariance of the stored rows."""
+    _require_gradual_underflow()
+    response, magnitude, error = (np.empty(len(weights)) for _ in range(3))
+    for start, matrix in batches():
+        sl = slice(start, start + matrix.shape[0])
+        response[sl], magnitude[sl], error[sl] = _row_statistics(matrix, precision)
+    _, _, _, plain, first, second = _constant_witnesses(response, magnitude, error, weights, groups, group_count)
+    # The normal equations must also retain the curvature of the witnessing
+    # observation. Use a single row, or the smaller mass of a centered pair.
+    # sqrt before multiplying avoids squaring a tiny row sum prematurely.
+    floor = math.sqrt(float(np.finfo(precision).smallest_subnormal))
+    with np.errstate(over="ignore"):
+        if np.any(np.sqrt(weights[plain]) * (abs(response[plain]) - error[plain]) >= floor):
+            return True
+        gap = (response[first] - error[first]) - (response[second] + error[second])
+        if np.any(np.sqrt(np.minimum(weights[first], weights[second])) * (gap / math.sqrt(2)) >= floor):
+            return True
+
+    # An overlapping rounding interval does not prove equality. Subtract the
+    # two *lists of binary64 coefficients* before the accurate sum: individually
+    # rounded sums can agree even when the mathematical row responses differ.
+    relevant = weights > 0
+    grouped = relevant & (groups >= 0)
+    counts = np.bincount(groups[grouped], minlength=group_count)
+    relevant[grouped] = counts[groups[grouped]] > 1
+    reference = {}
+    for start, matrix in batches():
+        for local in np.flatnonzero(relevant[start : start + matrix.shape[0]]):
+            group = groups[start + local]
+            values = matrix.data[matrix.indptr[local] : matrix.indptr[local + 1]]
+            if group < 0:
+                nonzero = math.fsum(values) != 0
+            elif group not in reference:
+                reference[group] = -values
+                continue
+            else:
+                nonzero = math.fsum(chain(values, reference[group])) != 0
+            if nonzero:
+                raise ValueError("the absolute constraint gauge is not representable reliably in the selected dtype")
+    return False
+
+
 class QuadraticConstraints:
     """Energy sum w_i*(A_i phi-target_i-c_group)^2; group=-1 means c=0."""
 
     def __init__(self, matrix, weights=1.0, targets=0.0, groups=None):
-        if np.iscomplexobj(matrix.data):
-            raise ValueError("real constraint matrix required")
+        _require_gradual_underflow()
+        # Validate source operands before scipy can erase a small absolute
+        # response by narrowing an integer or wider floating coefficient.
+        if hasattr(matrix, "tocoo"):
+            canonical = getattr(matrix, "has_canonical_format", False)
+            if not canonical or matrix.dtype.kind != "f" or matrix.dtype.itemsize > 8:
+                entries = matrix.tocoo(copy=False)
+                coefficients = declared_float64(entries.data, "constraint coefficients")
+                if not canonical:
+                    coefficients = _coalesce_slots(entries.row, entries.col, coefficients)
+                matrix = coo_matrix((coefficients, (entries.row, entries.col)), shape=entries.shape)
+        else:
+            matrix = declared_float64(matrix, "constraint coefficients")
         self.matrix = csr_matrix(matrix, dtype=np.float64, copy=True)
         self.matrix.sum_duplicates()
         self.matrix.eliminate_zeros()
         n = self.matrix.shape[0]
-        self.weights = np.broadcast_to(np.asarray(weights, float), (n,)).copy()
-        self.targets = np.broadcast_to(np.asarray(targets, float), (n,)).copy()
+        self.weights = np.broadcast_to(declared_float64(weights, "constraint weights"), (n,)).copy()
+        self.targets = np.broadcast_to(declared_float64(targets, "constraint targets"), (n,)).copy()
         raw = np.full(n, -1, np.int64) if groups is None else checked_integers(groups)
         if (
             raw.shape != (n,)
@@ -97,20 +196,16 @@ class QuadraticConstraints:
         return float(self.diagonal.sum())
 
     def _constant_witnesses(self):
-        response = np.asarray(self.matrix.sum(axis=1)).ravel()
-        magnitude = np.asarray(abs(self.matrix).sum(axis=1)).ravel()
-        error = (np.diff(self.matrix.indptr) + 2) * np.finfo(float).eps * magnitude
+        response, magnitude, error = _row_statistics(self.matrix)
         return _constant_witnesses(response, magnitude, error, self.weights, self.groups, len(self.group_sum))
+
+    def constant_gauge(self, precision):
+        return _constant_gauge(lambda: [(0, self.matrix)], self.weights, self.groups, len(self.group_sum), precision)
 
     @property
     def anchors_constant(self) -> bool:
-        """Positive-weight rows distinguish a constant shift after centering.
-
-        The test discounts rounding in the coefficient sums of interpolated
-        differences. A genuinely small coefficient in a one-node row still counts.
-        """
-        _, _, _, plain, first, _ = self._constant_witnesses()
-        return bool(plain.size or first.size)
+        """Whether the rows resolve a uniform offset; an unresolved nonzero response raises."""
+        return self.constant_gauge(np.float64)
 
     def constant_anchor_resistance(self, path_resistance: float) -> float:
         """Bound max nodal error squared / total quadratic error energy.
@@ -304,7 +399,7 @@ class QuadraticConstraints:
         """
         if np.iscomplexobj(targets):
             raise ValueError("constraint targets must be real")
-        targets = np.broadcast_to(np.asarray(targets, float), (self.matrix.shape[0],)).copy()
+        targets = np.broadcast_to(declared_float64(targets, "constraint targets"), (self.matrix.shape[0],)).copy()
         if not np.isfinite(targets).all():
             raise ValueError("invalid constraint targets")
         for array in self._structural_arrays():
@@ -334,6 +429,7 @@ def _check_csr(indptr, indices, shape) -> None:
 
 class _QuadraticOperator:
     def __init__(self, c, device, dtype=np.float32, *, layout="coo"):
+        _require_gradual_underflow()
         try:
             precision = np.dtype(dtype)
         except TypeError as error:
@@ -431,7 +527,7 @@ class _QuadraticOperator:
 
 
 def sample_matrix(points, origin, spacing, shape, support=None):
-    nodes, w, valid = point_stencils(points, origin, spacing, shape, support)
+    nodes, w, valid = constraint_stencils(points, origin, spacing, shape, support)
     if not valid.all():
         raise ValueError("constraint point outside valid support")
     n = len(nodes)
@@ -443,17 +539,15 @@ def sample_matrix(points, origin, spacing, shape, support=None):
 def pair_constraints(a, b, origin, spacing, shape, weight=1.0, targets=0.0, support=None):
     if np.asarray(a).shape != np.asarray(b).shape:
         raise ValueError("pair endpoints differ")
-    return QuadraticConstraints(
-        sample_matrix(a, origin, spacing, shape, support) - sample_matrix(b, origin, spacing, shape, support),
-        weight,
-        targets,
-    )
+    difference = sample_matrix(a, origin, spacing, shape, support) - sample_matrix(b, origin, spacing, shape, support)
+    check_pair_resolution(a, b, np.diff(difference.indptr) == 0)
+    return QuadraticConstraints(difference, weight, targets)
 
 
 def consensus_constraints(points, segments, length_weights, origin, spacing, shape, weight=1.0, support=None):
     return QuadraticConstraints(
         sample_matrix(points, origin, spacing, shape, support),
-        np.asarray(length_weights) * weight,
+        declared_float64(length_weights, "length_weights") * declared_float64(weight, "weight"),
         groups=segments,
     )
 

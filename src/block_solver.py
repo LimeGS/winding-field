@@ -276,8 +276,9 @@ def solve_blocks(
     except caller-supplied exact fixed values. The first node is pinned to zero
     only when neither prescribed values nor the original weighted rows fix the
     offset. An all-NaN provider supplies no pins. A constraint callback can
-    declare its boolean ``anchors_constant`` for the original problem; otherwise
-    a whole-domain geometry query determines it if there are no prescribed pins. ``order`` lists every chunk once;
+    declare its boolean ``anchors_constant`` for the original problem. Without
+    a declaration, or to check a positive declaration in float32, a whole-domain
+    geometry query determines the gauge if there are no prescribed pins. ``order`` lists every chunk once;
     with ``partial_order`` it lists only the owned chunks, the others are never
     solved or stored, and the required ``fixed`` provider must supply the values
     their nodes take inside an owned block's halo (unset nodes there read as 0).
@@ -558,24 +559,28 @@ def solve_blocks(
                     break
         row_anchor = False
         if not physical_pin and constraints is not None:
-            declaration = getattr(constraints, "anchors_constant", None)
             if isinstance(constraints, StencilConstraints):
-                row_anchor = constraints.anchors_constant
-            elif declaration is None:
-                # Opaque providers can declare a bool to avoid this full geometry
-                # query. A bounded restriction alone cannot distinguish an absolute
-                # row from the in-crop portion of a difference to a remote endpoint.
-                lo = np.zeros(3, np.int64)
-                rows = constraints(lo, np.asarray(shape), lambda nodes: np.zeros(np.shape(nodes), np.float64))
-                if rows is not None and (
-                    not isinstance(rows, QuadraticConstraints) or rows.matrix.shape[1] != math.prod(shape)
-                ):
-                    raise ValueError("constraint provider must return global QuadraticConstraints for full bounds")
-                row_anchor = rows is not None and rows.anchors_constant
-            elif isinstance(declaration, (bool, np.bool_)):
-                row_anchor = bool(declaration)
+                row_anchor = constraints.constant_gauge(np.dtype(dtype))
             else:
-                raise ValueError("constraint provider anchors_constant must be boolean")
+                declaration = getattr(constraints, "anchors_constant", None)
+                if declaration is not None and not isinstance(declaration, (bool, np.bool_)):
+                    raise ValueError("constraint provider anchors_constant must be boolean")
+                if declaration is None or (declaration and dtype == "float32"):
+                    # A positive declaration for the original problem cannot show
+                    # that the offset survives narrowing into the local solve.
+                    lo = np.zeros(3, np.int64)
+                    rows = constraints(lo, np.asarray(shape), lambda nodes: np.zeros(np.shape(nodes), np.float64))
+                    if rows is not None and (
+                        not isinstance(rows, QuadraticConstraints) or rows.matrix.shape[1] != math.prod(shape)
+                    ):
+                        raise ValueError("constraint provider must return global QuadraticConstraints for full bounds")
+                    row_anchor = rows is not None and rows.constant_gauge(np.dtype(dtype))
+                    if declaration and not row_anchor:
+                        raise ValueError(
+                            "constraint provider declared an absolute gauge without a representable witness"
+                        )
+                else:
+                    row_anchor = bool(declaration)
         zero_gauge = not (physical_pin or row_anchor)
         if fixed is None:
             boundary = "natural-zero-gauge" if zero_gauge else "natural-constraint-offset"

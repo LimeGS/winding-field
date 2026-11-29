@@ -564,3 +564,138 @@ def test_nonlinear_strict_input_rejects_a_hard_value_beyond_binary64_integer_pre
             fixed=np.array([2**53 + 1, 0], dtype=np.int64).reshape(shape),
             field_atol=2,
         )
+
+
+def test_fractional_pairs_and_centered_samples_remain_exactly_relative_in_archives(tmp_path):
+    from fractions import Fraction
+
+    from constraint_templates import StencilConstraints
+
+    m = impl()
+    a = [[0.173, 0.859, 0.332], [0.999, 0.128, 0.946]]
+    b = [[0.823, 0.285, 0.029], [0.616, 0.212, 0.059]]
+    grid = [0] * 3, [1] * 3, [2] * 3
+    for plain, stencil, want in (
+        (m.pair_constraints(a, b, *grid), StencilConstraints.pairs(a, b, *grid), 0),
+        (m.consensus_constraints(a, [1, 1], [1, 2], *grid), StencilConstraints.consensus(a, [1, 1], [1, 2], *grid), 1),
+    ):
+        for i in range(2):
+            assert sum(map(Fraction, plain.matrix.getrow(i).data)) == want
+        for rows in (plain, stencil):
+            path = tmp_path / f"{type(rows).__name__}-{want}.npz"
+            rows.save(path)
+            restored = type(rows).load(path)
+            assert not restored.anchors_constant
+
+
+def test_positive_physical_sample_corner_cannot_quietly_disappear():
+    m = impl()
+    with pytest.raises(ValueError, match="positive constraint interpolation weight"):
+        m.pair_constraints([[1e-20, 0, 0]], [[1, 0, 0]], [0] * 3, [1] * 3, [2] * 3)
+
+
+def test_declared_integer_offset_must_survive_coefficient_conversion():
+    from scipy.sparse import csr_matrix
+
+    from constraint_templates import StencilConstraints
+
+    data = np.array([[2**53, -(2**53 + 1)]], np.int64)
+    for build in (
+        lambda: impl().QuadraticConstraints(csr_matrix(data)),
+        lambda: StencilConstraints([[0, 1]], data, [1, 1, 2]),
+    ):
+        with pytest.raises(ValueError, match="represent.*exactly"):
+            build()
+
+
+@pytest.mark.parametrize(
+    "values,nodes,expected",
+    [
+        ([1.0, 2**-54, -1.0], [0, 0, 0], [2**-54, 0.0]),
+        ([2**54, 1.0, -(2**54), -1.0], [0, 0, 0, 1], [1.0, -1.0]),
+    ],
+)
+def test_duplicate_nodal_coefficients_preserve_gauge_and_exterior_value(values, nodes, expected):
+    from scipy.sparse import coo_matrix, csr_matrix
+
+    from constraint_templates import StencilConstraints
+
+    coo = coo_matrix((values, (np.zeros(len(nodes)), nodes)), shape=(1, 2))
+    csr = csr_matrix((values, nodes, [0, len(nodes)]), shape=(1, 2))
+    stencil = StencilConstraints([nodes], [values], (1, 1, 2))
+    for rows in (
+        impl().QuadraticConstraints(coo),
+        impl().QuadraticConstraints(csr),
+        stencil.restrict([0, 0, 0], [1, 1, 2], lambda _: pytest.fail("no exterior")),
+    ):
+        np.testing.assert_array_equal(rows.matrix.toarray(), [expected])
+        assert rows.anchors_constant == (sum(expected) != 0)
+    assert stencil.anchors_constant == (sum(expected) != 0)
+    if expected[1]:
+        local = stencil.restrict([0, 0, 1], [1, 1, 2], lambda nodes: np.full(len(nodes), 4.0))
+        assert local.targets.item() == -4 * expected[0]
+
+
+def test_duplicate_sum_that_cannot_be_represented_refuses_without_rounding():
+    from scipy.sparse import coo_matrix
+
+    from constraint_templates import StencilConstraints
+
+    values = [1.0, 2**-54]
+    for build in (
+        lambda: impl().QuadraticConstraints(coo_matrix((values, ([0, 0], [0, 0])), shape=(1, 1))),
+        lambda: StencilConstraints([[0, 0]], [values], (1, 1, 1)),
+    ):
+        with pytest.raises(ValueError, match="repeated constraint coefficients"):
+            build()
+
+
+@pytest.mark.parametrize("builder", ["monolithic", "stencil"])
+def test_distinct_endpoint_pair_cannot_turn_into_an_empty_row(builder):
+    from constraint_templates import StencilConstraints
+
+    make = impl().pair_constraints if builder == "monolithic" else StencilConstraints.pairs
+    point = 0.25
+    with pytest.raises(ValueError, match="indistinguishable"):
+        make([[point, 0, 0]], [[np.nextafter(point, 1), 0, 0]], [0] * 3, [1] * 3, [2] * 3)
+
+
+@pytest.mark.parametrize("relation", ["huber", "hinge"])
+def test_unresolved_offset_cannot_change_a_nonlinear_problem(relation):
+    from scipy.sparse import csr_matrix
+
+    m = impl()
+    rows = m.QuadraticConstraints(csr_matrix([[1, -1 + 2**-52]]), targets=1)
+    options = dict(constraints=rows, robust_delta=1) if relation == "huber" else dict(separation=rows)
+    with pytest.raises(ValueError, match="absolute constraint gauge"):
+        m.solve_with_relations(np.zeros((1, 1, 2, 3)), np.ones((1, 1, 2)), dtype="float64", **options)
+
+
+def test_denormal_flushing_cannot_turn_an_absolute_row_into_a_relative_one():
+    from scipy.sparse import csr_matrix
+
+    from constraint_templates import StencilConstraints
+
+    # Use the bit pattern so neither Python nor scipy can flush the coefficient
+    # while building the test. Check both construction and a later gauge query.
+    data = np.array([1, 0xBFF0000000000000, 0x3FF0000000000000], np.uint64).view(np.float64)
+    matrix = csr_matrix((data, [0, 1, 2], [0, 3]), shape=(1, 3))
+    factories = (
+        lambda: impl().QuadraticConstraints(matrix),
+        lambda: StencilConstraints([[0, 1, 2]], data[None, :], (1, 1, 3)),
+    )
+    rows = [factory() for factory in factories]
+    for c in rows:
+        with pytest.raises(ValueError, match="absolute constraint gauge"):
+            c.constant_gauge(np.float64)
+    try:
+        if not torch.set_flush_denormal(True):
+            pytest.skip("the host cannot enable denormal flushing")
+        for factory in factories:
+            with pytest.raises(ValueError, match="gradual underflow"):
+                factory()
+        for c in rows:
+            with pytest.raises(ValueError, match="gradual underflow"):
+                c.constant_gauge(np.float64)
+    finally:
+        torch.set_flush_denormal(False)

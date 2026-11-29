@@ -45,6 +45,31 @@ def test_pilot_cli_field_budget_overrides_dataset(paris_inputs):
     assert solver["field_atol"] == 0.5 * data["sheet_step"]
 
 
+def test_pilot_cli_records_input_error_before_dataset_load(tmp_path):
+    from coarse_reference import main
+
+    output = tmp_path / "failed"
+    assert main(["--config", str(tmp_path / "missing.json"), "--output", str(output)]) == 2
+    receipt = json.loads((output / "receipt.json").read_text())
+    assert receipt["status"] == "ERROR" and receipt["error"]["stage"] == "input"
+
+
+def test_failed_pilot_certificate_keeps_numerical_evidence(paris_inputs, monkeypatch):
+    import field_certification
+    from coarse_reference import main
+
+    def rejected(*args, **kwargs):
+        raise ValueError("persisted field failed certification")
+
+    monkeypatch.setattr(field_certification, "certify_configured", rejected)
+    output = paris_inputs.root / "failed-certificate"
+    assert main(pilot_command(paris_inputs, output)) == 2
+    receipt = json.loads((output / "receipt.json").read_text())
+    assert receipt["status"] == "ERROR" and receipt["error"]["stage"] == "certification"
+    assert receipt["global_converged"] and receipt["comparison_passed"]
+    assert (output / receipt["artifacts"]["assembled"]["field"]).is_file()
+
+
 def test_non_cubic_affine_pilot_preserves_physical_endpoints_and_zero_gauge():
     from coarse_reference import run_pilot_arrays
 
@@ -173,7 +198,7 @@ def test_curved_gradient_uses_same_outer_faces_and_satisfies_fine_interior_equat
     z, y, x = np.indices(shape)
     a = np.array([0.012, -0.009, 0.006])
     target = np.stack([2 * a[0] * x * h[0], 2 * a[1] * y * h[1], 2 * a[2] * z * h[2]], -1)
-    mono, tiled, _, receipt = run_pilot_arrays(target, np.ones(shape), h, halo=2, sweeps=4, rtol=1e-6)
+    mono, tiled, _, receipt = run_pilot_arrays(target, np.ones(shape), h, halo=2, sweeps=16, rtol=1e-6)
     assert receipt["status"] == "PASS"
     interior_laplacian = sum(
         np.diff(mono, n=2, axis=axis)[tuple(slice(None) if k == axis else slice(1, -1) for k in range(3))]
@@ -185,7 +210,7 @@ def test_curved_gradient_uses_same_outer_faces_and_satisfies_fine_interior_equat
             face = [slice(None)] * 3
             face[axis] = side
             np.testing.assert_array_equal(tiled[tuple(face)], mono[tuple(face)])
-    assert receipt["configuration"]["sweeps"] == 4
+    assert receipt["configuration"]["sweeps"] == 16
 
 
 def test_parent_pairs_are_subselected_and_reindexed_without_resampling():
@@ -363,7 +388,7 @@ def test_external_reference_preserves_global_offset_step_and_shifted_control(ext
     assert runs[0][2]["input_hashes"] == runs[1][2]["input_hashes"]
 
 
-@pytest.mark.parametrize("problem", ["frame", "hash", "coverage", "step", "unconverged", "unpaired"])
+@pytest.mark.parametrize("problem", ["frame", "hash", "coverage", "step", "unconverged", "failed_pilot", "unpaired"])
 def test_invalid_external_reference_is_rejected(external_reference, problem):
     from coarse_reference import run_pilot_arrays
 
@@ -385,6 +410,8 @@ def test_invalid_external_reference_is_rejected(external_reference, problem):
         args["sheet_step"] = 1.0
     elif problem == "unconverged":
         meta["solver"]["converged"] = False
+    elif problem == "failed_pilot":
+        meta["pilot_gate_status"] = "FAIL"
     else:
         args["external_metadata"] = None
     metadata_path.write_text(json.dumps(meta))
@@ -569,7 +596,7 @@ def test_long_crossing_pair_is_preserved_by_pilot_sweeps(external_reference):
         pairs,
         origin_xyz=[8, 12, 16],
         halo=1,
-        sweeps=4,
+        sweeps=16,
         rtol=1e-6,
         external_reference=path,
         external_metadata=metadata_path,

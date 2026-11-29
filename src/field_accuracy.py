@@ -15,6 +15,16 @@ _EPS = np.finfo(np.float64).eps
 _TINY = np.finfo(np.float64).tiny
 
 
+def _require_gradual_underflow():
+    """Reject host arithmetic which flushes nonzero subnormals to zero."""
+    # Check with *runtime arithmetic* and inspect the resulting bits: comparisons
+    # against a subnormal can themselves treat it as zero under DAZ/FTZ.
+    for unsigned, scalar in ((np.uint32, np.float32), (np.uint64, np.float64)):
+        least = np.array([1], dtype=unsigned).view(scalar)
+        if (least + least).view(unsigned)[0] != 2:
+            raise ValueError("numeric checks require gradual underflow; disable denormal flushing")
+
+
 def declared_float64(value, name):
     """Read a declared objective operand without losing information before certification.
 

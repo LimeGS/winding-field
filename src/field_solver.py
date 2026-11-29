@@ -329,8 +329,12 @@ def _check_reference_cast(source, result):
 def _anchors_constant(constraints, extra, weight):
     # QuadraticConstraints knows the row sums before forming normal equations.
     # Existing operator-only providers can establish the same condition via A·1.
-    declaration = getattr(constraints, "anchors_constant", None)
-    if declaration is not None and (not declaration or weight.dtype == torch.float64):
+    if hasattr(constraints, "constant_gauge"):
+        precision = np.float32 if weight.dtype == torch.float32 else np.float64
+        declaration = constraints.constant_gauge(precision)
+    else:
+        declaration = getattr(constraints, "anchors_constant", None)
+    if declaration is not None and not declaration:
         return bool(declaration)
     # A narrowing cast can erase the signed row sum even if every individual
     # nonzero coefficient survived (e.g. 1 and -1 + 1e-8 in float32).

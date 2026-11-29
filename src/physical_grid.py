@@ -2,6 +2,7 @@
 
 import hashlib
 import itertools
+import math
 
 import numpy as np
 from scipy.ndimage import map_coordinates
@@ -71,6 +72,33 @@ def point_stencils(xyz, origin_xyz, spacing_xyz, shape_zyx, support=None):
     return nodes, weights, valid
 
 
+def constraint_stencils(xyz, origin_xyz, spacing_xyz, shape_zyx, support=None):
+    """Trilinear observation coefficients with an exact partition of unity in binary64.
+
+    Round corners to a common 2**-53 lattice. Assign the shortfall to the
+    largest corner using integer arithmetic. Differences at shared nodes are
+    then exactly representable too, including after serialization.
+    """
+    nodes, weights, valid = point_stencils(xyz, origin_xyz, spacing_xyz, shape_zyx, support)
+    scale = 2**53
+    units = np.rint(weights * scale).astype(np.int64)
+    if np.any((weights > 0) & (units == 0)):
+        raise ValueError("positive constraint interpolation weight is too small for an exact partition of unity")
+    units[np.arange(len(units)), np.argmax(weights, axis=1)] += valid.astype(np.int64) * scale - units.sum(axis=1)
+    normalized = units / scale
+    # Bound the change even at the compensating corner. At a shared node the
+    # difference of two normalized samples can thus change by at most 16 units.
+    if np.any(np.abs(normalized - weights) > 8 / scale):
+        raise ValueError("constraint interpolation normalization exceeds eight binary64 lattice units")
+    return nodes, normalized, valid
+
+
+def check_pair_resolution(a_xyz, b_xyz, empty):
+    """A point difference can vanish after two separately rounded interpolations."""
+    if np.any(empty & np.any(np.asarray(a_xyz) != np.asarray(b_xyz), axis=1)):
+        raise ValueError("distinct constraint endpoints have indistinguishable interpolation weights")
+
+
 def grid_shape(lo_xyz, hi_xyz, spacing_xyz, shape_zyx=None):
     lo, hi, spacing = (np.asarray(a, float) for a in (lo_xyz, hi_xyz, spacing_xyz))
     if any(a.shape != (3,) for a in (lo, hi, spacing)) or not np.isfinite([lo, hi, spacing]).all():
@@ -93,8 +121,40 @@ def grid_shape(lo_xyz, hi_xyz, spacing_xyz, shape_zyx=None):
     return tuple(int(v) for v in np.ceil(extent)[::-1])
 
 
-def _source_crop(volume, origin_xyz, spacing_xyz, shape_zyx, source_spacing_xyz, source_origin_xyz, receipts):
-    """Read the enclosing native crop and return fractional crop indices per destination axis (ZYX)."""
+def _nearest_indices(origin, spacing, start, length, source_origin, source_spacing, size):
+    """Map both affine lattices exactly; the higher native index owns a midpoint tie."""
+    ratios = [value.as_integer_ratio() for value in (origin, spacing, source_origin, source_spacing)]
+    # IEEE denominators are powers of two. A shared denominator gives integer
+    # world coordinates without rounding either destination or source nodes.
+    scale = max(d for _, d in ratios)
+    origin, spacing, source_origin, source_spacing = (n * (scale // d) for n, d in ratios)
+    offset = origin + int(start) * spacing - source_origin
+    length = int(length)
+    if offset < 0 or offset + (length - 1) * spacing > (int(size) - 1) * source_spacing:
+        raise ValueError("requested grid extends outside source support")
+    first = 2 * offset + source_spacing
+    step = 2 * spacing
+    divisor = 2 * source_spacing
+    return np.fromiter(((first + i * step) // divisor for i in range(length)), dtype=np.intp, count=length)
+
+
+def _source_crop(
+    volume,
+    origin_xyz,
+    spacing_xyz,
+    shape_zyx,
+    source_spacing_xyz,
+    source_origin_xyz,
+    receipts,
+    *,
+    nearest=False,
+    start_zyx=(0, 0, 0),
+):
+    """Read the enclosing native crop and return indices per destination axis (ZYX)."""
+    if nearest:
+        from field_accuracy import _require_gradual_underflow
+
+        _require_gradual_underflow()
     origin, spacing, src_spacing, src_origin = (
         np.asarray(a, float) for a in (origin_xyz, spacing_xyz, source_spacing_xyz, source_origin_xyz)
     )
@@ -109,16 +169,26 @@ def _source_crop(volume, origin_xyz, spacing_xyz, shape_zyx, source_spacing_xyz,
     shape = np.asarray(shape_zyx)
     if shape.shape != (3,) or shape.dtype.kind not in "iu" or (shape < 1).any():
         raise ValueError("invalid ZYX shape")
+    start = np.asarray(start_zyx)
+    if start.shape != (3,) or start.dtype.kind not in "iu" or (start < 0).any():
+        raise ValueError("invalid ZYX destination grid offset")
     axes = []
     for i, length in enumerate(shape):
         a = 2 - i
-        points = origin[a] + np.arange(length) * spacing[a]
-        high = src_origin[a] + (volume.shape[i] - 1) * src_spacing[a]
-        if not np.isfinite(points).all() or points[0] < src_origin[a] or points[-1] > high:
-            raise ValueError("requested grid extends outside source support")
-        axes.append(np.clip(_node_indices(points, src_origin[a], src_spacing[a]), 0, volume.shape[i] - 1))
-    lo = np.array([int(np.floor(axis[0])) for axis in axes])
-    hi = [int(np.ceil(axis[-1])) + 1 for axis in axes]
+        if nearest:
+            axes.append(
+                _nearest_indices(
+                    origin[a], spacing[a], start[i], length, src_origin[a], src_spacing[a], volume.shape[i]
+                )
+            )
+        else:
+            points = origin[a] + (start[i] + np.arange(length)) * spacing[a]
+            high = src_origin[a] + (volume.shape[i] - 1) * src_spacing[a]
+            if not np.isfinite(points).all() or points[0] < src_origin[a] or points[-1] > high:
+                raise ValueError("requested grid extends outside source support")
+            axes.append(np.clip(_node_indices(points, src_origin[a], src_spacing[a]), 0, volume.shape[i] - 1))
+    lo = np.array([int(axis[0]) for axis in axes])
+    hi = [math.ceil(axis[-1].item()) + 1 for axis in axes]
     crop = _read_crop(volume, lo, hi, src_spacing, receipts)
     return crop, tuple(axis - a for axis, a in zip(axes, lo)), lo
 
@@ -174,11 +244,27 @@ def sample_volume(
     receipts=None,
     *,
     dtype=np.float32,
+    start_zyx=(0, 0, 0),
 ):
+    if dtype is None and order != 0:
+        raise ValueError("native dtype sampling requires nearest neighbours")
     crop, axes, _ = _source_crop(
-        volume, origin_xyz, spacing_xyz, shape_zyx, source_spacing_xyz, source_origin_xyz, receipts
+        volume,
+        origin_xyz,
+        spacing_xyz,
+        shape_zyx,
+        source_spacing_xyz,
+        source_origin_xyz,
+        receipts,
+        nearest=order == 0,
+        start_zyx=start_zyx,
     )
-    result = _sample_axes(crop, axes, order, dtype)
+    if dtype is None:
+        # Gather native values directly. Even with integer output, ndimage can
+        # round a 64-bit intensity through double at a fractional coordinate.
+        result = crop[np.ix_(*axes)]
+    else:
+        result = _sample_axes(crop, axes, order, dtype)
     if not np.isfinite(result).all():
         raise ValueError("nonfinite sampled volume")
     return result

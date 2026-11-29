@@ -126,23 +126,27 @@ foreground prior rather than assuming every nonzero soft score is paper.
 
 ## Anchors and reusable caches
 
-The generic solver uses a prescribed value, positive reference penalty or
-recognized absolute observation to set the field level. Otherwise it pins
-node zero. The built-in constraint test discounts sums of coefficients that
-fall within its roundoff allowance. If a small nonzero sum is the only
-evidence for an absolute level, check the solver's `gauge` receipt. A
-`zero` gauge means that the field and its reported error bound assume the
-additional node-zero condition.
+A prescribed value, positive reference penalty or absolute observation can
+set the field level. When the built-in row solver needs a gauge, it checks
+whether shifting every node by the same amount affects any positive-weight
+row or changes the relative responses within a consensus group. It pins node
+zero only for shift-invariant rows. If it detects an absolute level that
+the chosen precision cannot resolve reliably, it rejects the solve.
+The `gauge` receipt identifies which problem the reported field bound covers.
 
 If justified, `context.exterior_faces` lists selected grid faces (`x_min`,
 `x_max`, `y_min`, `y_max`, `z_min`, `z_max`) and `context.exterior_authority`
 records the evidence. The raw global route pins a face node to zero when its
 nearest CT sample equals `context.black_value` (default zero). The sampler
-converts intensities to FP32 before this comparison. Typical 8-bit and
-16-bit integer CT codes are exact in FP32. For higher-precision CT, distinct
-codes can round to the same value. Check that the exterior code remains
-distinguishable or supply an independently prepared fixed mask to the
-cache-based global route.
+compares the native CT intensity with the exact numeric value parsed from
+JSON. Nearest-neighbour selection evaluates both affine grids exactly from the
+declared binary64 origins, spacings and integer node indices. A face uses
+the same global indices as the volume. Exact midpoint ties select the
+higher source index, and samples outside source support are rejected.
+The sampler preserves distinct 64-bit integer and floating-point values.
+CT classification requires IEEE gradual underflow and rejects a host mode
+that flushes subnormal values to zero. A background value outside the CT dtype's range or between two representable
+intensities matches no samples. Use a JSON integer for a 64-bit integer code.
 
 The standalone `whole_reference` route requires at least ten such distinct
 face nodes. The arrival routes additionally require observed air and finite
@@ -160,10 +164,16 @@ If a cache configuration also declares prediction/orientation settings or
 non-CT observation sources, those declarations must match the cache metadata's
 `observation_config`. Current observation producers write that binding. A legacy
 cache without it can be used with a cache-only configuration, but cannot silently
-override contradictory declarations about those predictions. The cached global
-route takes anchors directly from `fixed`. Declaring a different CT source,
-black value or set of exterior faces does not recompute or cross-check cached
-anchors. Preserve the acquisition and boundary provenance with the cache.
+override contradictory declarations about those predictions.
+
+When `context.exterior_faces` is supplied with a cache, the global runner
+checks the cached fixed values against the requested boundary conditions.
+Every black CT node on a declared face must be fixed at zero, and every
+other node must be unpinned. Nonempty face lists require a readable CT.
+An explicitly empty list requires all cached nodes to be unpinned. Omitting
+`exterior_faces` selects the cached fixed values as the boundary authority.
+For an independently prepared mask, preserve its acquisition and boundary
+provenance with the cache.
 
 ## Construction settings and artifacts
 
@@ -172,19 +182,17 @@ Set `solver.field_atol_turns` to require a conservative upper bound on the maxim
 
 In coarse and continuous tile pilots the bound applies to the decoded assembled field on the global equations with fixed outer faces. Coarse, monolithic comparison and individual tile solves use their own residual criterion. The standalone coarse pilot accepts `--field-atol-turns` to override the dataset value.
 
-For `tools/run_coherence.py continuous-pilot`, inspect `pilot/receipt.json`.
-Require both `status == "PASS"` for the comparison gates and
-`global_converged == true` for the assembled field's residual and any
-requested error budget. Without a field budget the comparison gates can
-pass while the global residual exceeds tolerance. Conversely, the runner
-uses only `global_residual_converged` for its top-level case flag, so exit
-zero is possible even when the requested field bound fails. In that case
-`pilot/assembled.npy` can still exist with a provisional `field_status`
-in its sidecar. The standalone `src/coarse_reference.py` uses the pilot's
-`status` as its exit criterion.
+Both `tools/run_coherence.py continuous-pilot` and the standalone
+`src/coarse_reference.py` return success only when all comparison gates
+pass and the assembled field satisfies the global residual tolerance and
+any requested field-error budget. Inspect `comparison_passed`,
+`global_residual_converged` and `global_converged` in the pilot receipt
+to identify a failing gate. A failed run can still write
+`pilot/assembled.npy` for diagnosis. Use the receipt to decide whether to
+accept the run.
 
-After a continuous pilot, point `RUN` at its output directory. This check
-exits successfully only when the receipt records both results:
+For a receipt from this or an earlier version, point `RUN` at the output
+directory and run
 
 ```sh
 jq -e '.status == "PASS" and .global_converged == true' "$RUN/pilot/receipt.json"

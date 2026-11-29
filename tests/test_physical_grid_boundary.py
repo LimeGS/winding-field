@@ -114,3 +114,76 @@ def test_imported_stride_172_8um_pair_retains_exact_final_node():
     # X ramp: 1.5 at the first endpoint, exactly 3 at the final node.
     ramp = np.indices((6, 6, 4))[2].ravel()
     np.testing.assert_allclose(rows.matrix @ ramp, [-1.5], atol=1e-14, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [None, np.float32])
+def test_nearest_uses_physical_midpoint_despite_coordinate_cancellation(dtype):
+    from physical_grid import sample_volume
+
+    src = np.array([[[255, 0]]], np.uint8)
+    for point, expected in [(-(2.0**-54), 255), (0, 0), (2.0**-54, 0)]:
+        result = sample_volume(src, [point, 0, 0], [1] * 3, [1] * 3, [2, 1, 1], [-1, 0, 0], order=0, dtype=dtype)
+        assert result.item() == expected
+
+
+def test_nearest_compares_to_exact_nonrepresentable_midpoint_at_later_voxels():
+    from fractions import Fraction
+
+    from physical_grid import sample_volume
+
+    src = np.arange(8, dtype=np.uint64).reshape(1, 1, -1)
+    origin, step = -3.0, float(np.nextafter(2.0, np.inf))
+    # The midpoint between voxels 6 and 7 does not fit in binary64.
+    midpoint = Fraction(origin) + Fraction(13, 2) * Fraction(step)
+    middle = float(midpoint)
+    for point in [np.nextafter(middle, -np.inf), middle, np.nextafter(middle, np.inf)]:
+        result = sample_volume(src, [point, 0, 0], [1] * 3, [1] * 3, [step, 1, 1], [origin, 0, 0], order=0, dtype=None)
+        assert result.item() == (6 if Fraction(point) < midpoint else 7)
+
+
+def test_native_nearest_keeps_exact_integer_crop_bounds_at_large_offsets():
+    from physical_grid import sample_volume
+
+    class IndexVolume:
+        shape = (1, 1, 2**53 + 10)
+
+        def __getitem__(self, slices):
+            x = slices[-1]
+            return np.arange(x.start, x.stop, dtype=np.uint64).reshape(1, 1, -1)
+
+    result = sample_volume(IndexVolume(), [2**53, 0, 0], [1] * 3, [1] * 3, [1] * 3, [-1, 0, 0], order=0, dtype=None)
+    assert result.item() == 2**53 + 1
+
+
+@pytest.mark.parametrize("first,expected", [(np.nextafter(0.25, 0), 255), (0.25, 0), (np.nextafter(0.25, 1), 0)])
+def test_destination_affine_sum_selects_same_ct_voxel_for_volume_and_face(first, expected):
+    from physical_grid import sample_volume
+
+    ct = np.array([[[255, 0]]], np.uint8)
+    args = dict(origin_xyz=[first, 0, 0], spacing_xyz=[0.25, 1, 1], source_spacing_xyz=[1] * 3, order=0, dtype=None)
+    full = sample_volume(ct, shape_zyx=[1, 1, 2], **args)
+    reads = []
+    face = sample_volume(ct, shape_zyx=[1, 1, 1], start_zyx=[0, 0, 1], receipts=reads, **args)
+    assert face.item() == full[0, 0, 1] == expected
+    assert reads[0]["crop_hi_zyx"][2] - reads[0]["crop_lo_zyx"][2] == 1
+
+
+@pytest.mark.parametrize(
+    "origin,spacing,start,native_origin",
+    [(np.nextafter(0.25, 1), 0.75, 1, 0), (np.nextafter(0.25, 0), 0.25, 1, 0.5)],
+)
+def test_nearest_rejects_exact_outside_even_if_float_point_rounds_to_endpoint(origin, spacing, start, native_origin):
+    from physical_grid import sample_volume
+
+    with pytest.raises(ValueError, match="outside source support"):
+        sample_volume(
+            np.ones((1, 1, 2)),
+            [origin, 0, 0],
+            [spacing, 1, 1],
+            [1] * 3,
+            [1] * 3,
+            [native_origin, 0, 0],
+            order=0,
+            dtype=None,
+            start_zyx=[0, 0, start],
+        )

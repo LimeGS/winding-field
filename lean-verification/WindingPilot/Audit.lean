@@ -1,3 +1,4 @@
+import WindingPilot.FieldValues
 import WindingPilot.Owned
 import WindingPilot.ResidualAccuracy
 import WindingPilot.Robust
@@ -13,6 +14,7 @@ import WindingPilot.Optimality
 import WindingPilot.DualBound
 
 -- Exhaustive inventory of every explicitly named theorem, including helpers.
+#print axioms WindingPilot.Owned.fieldValues_lookup
 #print axioms WindingPilot.lowerBound_spec
 #print axioms WindingPilot.lowerBound_done
 #print axioms WindingPilot.lowerBound_true
@@ -268,3 +270,11 @@ import WindingPilot.DualBound
 #print axioms WindingPilot.ResidualAccuracy.enclosure
 #print axioms WindingPilot.ResidualAccuracy.sound
 #print axioms WindingPilot.Owned.minimum_of_owned
+#print axioms WindingPilot.Owned.singleTerm_response
+#print axioms WindingPilot.Owned.sparse_response
+#print axioms WindingPilot.Owned.sparseNormal_eq
+#print axioms WindingPilot.Owned.checkOwners_sound
+#print axioms WindingPilot.Owned.scatter_entry
+#print axioms WindingPilot.Owned.coeff_of_no_incidence
+#print axioms WindingPilot.Owned.accumulate_entry
+#print axioms WindingPilot.Owned.checkOwner_eq

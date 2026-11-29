@@ -100,10 +100,11 @@ inferred `/4` conversion. See the [configuration guide](DATASET.md) and the
 [editable example](examples/dataset.example.json).
 
 The generic solver uses fixed values, reference penalties or constraint rows
-to set the absolute field level. If it cannot resolve an offset from those
-inputs at working precision, it pins node zero. The receipt records that
-choice in `gauge`. An optional `field_atol` bounds the algebraic error for
-the problem with that gauge. [Derivation and assumptions](docs/METHOD.md#algebraic-accuracy-in-field-units)
+to set the absolute field level. When a gauge must be chosen, the built-in
+row solver pins node zero only if a uniform shift leaves the stored constraints
+invariant. If a nonzero response is too small to resolve at the selected
+precision, the solve raises an error. The receipt records the chosen `gauge`.
+An optional `field_atol` bounds the algebraic error for that problem. [Derivation and assumptions](docs/METHOD.md#algebraic-accuracy-in-field-units)
 Black pixels on an arbitrary crop boundary are **not** automatically exterior
 evidence: supply a hash-bound fixed cache or explicitly identified exterior faces
 when that boundary condition is justified.
@@ -172,8 +173,10 @@ conditions. Python bridge tests compare selected cases with the implementation.
 
 The checker can also certify a saved result against an independently supplied
 numerical problem, either exactly or under a requested error budget.
-Supported properties depend on the objective
-and format. Certifying an output checks the declared equations and saved values.
+For independent quadratic rows, the per-owner verifier checks the saved
+values against one set of global equations. It proves global minimality after
+checking that the owners cover every node exactly once. Other objectives and
+formats support different properties.
 Validating the selected observations, CT calibration and physical sheet
 identity requires separate evidence. See the [coverage table](lean-verification/COVERAGE.md)
 and the [installed verifier instructions](lean-verification/README.md#installed-verifier).

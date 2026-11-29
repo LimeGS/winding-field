@@ -152,8 +152,12 @@ nonnegative weight.
 Use integers or rational strings (e.g. `"3/8"`) for measured quantities, and
 `[node,value]` entries for hard anchors. Optional `sources` entries bind supporting files by
 `path` relative to the spec and `sha256`. The tool checks candidate dimensions, covers every
-node exactly once and converts the finite floats to their exact dyadic values. By default it
-checks global optimality. For a bound on absolute excess weighted energy, supply
+node exactly once and decodes the sign, significand and exponent from each
+stored FP32 or FP64 bit pattern. This preserves subnormal NPY values even
+when the host flushes subnormal arithmetic to zero. Checkpoint decoding and
+native AFV validation use host arithmetic and require gradual underflow and
+round-to-nearest-even. The checker rejects these inputs if the host is in
+an incompatible mode. By default the checker verifies global optimality. For a bound on absolute excess weighted energy, supply
 `--budget 1/1000000 --witness flux.json`, where the witness is a list of exact values in
 observation units, one per independent row in the same order. The weighted
 witness must balance on free nodes. Duplicate observations require equal
@@ -313,24 +317,54 @@ the merge.
 ### Owner proofs and configured publication
 
 For independently declared affine rows, use `--block-nodes N` with an
-`exact_minimum` request. The checker covers consecutive flat ZYX owners and
-indexes rows on disk. Each proof folds exterior values from the same frozen
-field into the local target. A `rows_file` object with `path` and `sha256`
-streams NDJSON observation rows. It enables owner mode, which defaults to
-64 nodes per owner. An `exact_minimum` request on more than 64 nodes also
-selects owner mode automatically when the rows are independent and no single
-`--proof` file is requested.
-Published ZIPs include one kernel-checked local proof per owner and a Python
-inventory of the owned ranges and proof hashes. The
-[composition theorem](WindingPilot/Owned.lean) gives global optimality under
-complete partition coverage, exact anchors and zero global normal entries at
-every free owned node. For an actual bundle, Python supplies the partition,
-incident rows and exterior values connecting those local proofs to the global
-objective. The current generator checks each local proof and relies on that
-translation for the global conclusion. A block with many incident rows may
-still produce a large local proof. A `grid` declaration expands its nodal
-operands into rows in memory before partitioning. Use a hash-bound
-`rows_file` for streaming predeclared independent rows.
+`exact_minimum` request. The checker assigns consecutive flat ZYX indices to owners. A
+`rows_file` object with `path` and `sha256` supplies NDJSON observations. It
+enables owner mode, which defaults to 64 nodes per owner. An `exact_minimum`
+request on more than 64 nodes also selects owner mode automatically when the
+rows are independent and no single `--proof` file is requested.
+
+The ZIP contains three kinds of replayable Lean source.
+
+- `FieldModel.lean` declares the original sparse affine rows, prescribed
+  anchors and decoded candidate values. Positive common denominators preserve
+  the minimizers. Lean checks that every row index is in bounds. It checks that the
+  balanced lookup tree contains exactly one field/anchor entry per node and
+  that every lookup agrees with the flat ZYX sequence.
+- Each module in `owners/` imports that same model. Lean checks the prescribed
+  value on each owned anchor and the global normal equation on each owned free
+  node. A crossing row reads the shared candidate at every endpoint.
+- `GlobalMinimum.lean` imports the owner proofs. Lean checks that the owned
+  index lists concatenate to the entire volume exactly once, then proves the
+  candidate feasible and globally minimizing over rational fields. The
+  [composition theorem](WindingPilot/Owned.lean) proves that the sparse
+  calculation agrees with the original quadratic objective.
+
+`owners.jsonl` lists the ranges and proof digests. The receipt records the
+inventory, model and global-proof digests. For a pinned row stream the ZIP also
+includes the frozen `observations.jsonl`. To replay the proofs, extract the ZIP
+into a fresh directory. From the built Lean project, set `proofdir` to that
+directory's absolute path and run:
+
+```bash
+set -e
+export LEAN_PATH="$proofdir${LEAN_PATH:+:$LEAN_PATH}"
+lake env lean --root="$proofdir" -DwarningAsError=true -o "$proofdir/FieldModel.olean" "$proofdir/FieldModel.lean"
+for f in "$proofdir"/owners/*.lean; do
+  lake env lean --root="$proofdir" -DwarningAsError=true -o "${f%.lean}.olean" "$f" || exit 1
+done
+lake env lean --root="$proofdir" -DwarningAsError=true "$proofdir/GlobalMinimum.lean"
+```
+
+Python translates input files and exact rational scales into the shared Lean
+declaration. It reads a frozen NDJSON stream in two passes, and memory-maps the
+saved field. Lean loads a model containing every field value and sparse row.
+Each owner scans the sparse rows once for incidence. It evaluates each incident
+row against the shared field and accumulates nonzero weighted deviations into
+a map of its owned coordinates. The number of scans grows with the number of
+owners. The verified balanced tree avoids linear searches for candidate and
+anchor values. This route has no volume-independent memory or production
+runtime bound. A `grid` declaration expands its nodal operands into
+rows in memory before translation.
 
 Datasets can pin a certificate plan by declaring its path and SHA-256 in
 `artifacts.certificate_plan`. The coherence runner then verifies its

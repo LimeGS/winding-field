@@ -52,10 +52,29 @@ def test_two_residuals_distinguish_an_arbitrary_offset_from_error_in_the_anchore
     ref = np.array([0.0, 1.0])
     seen = np.ones(2, bool)
     rhs = laplace @ ref
-    metrics = comparison.errors(ref + 3, seen, ref, seen, laplace, rhs, np.array([False, True]), 1.0)
-    assert metrics["reference_pin_error_turns"] == 3
+    free = np.array([False, True])
+    exact = comparison.errors(ref, seen, ref, seen, laplace, rhs, free, 1.0)
+    assert all(comparison.numerical_checks(exact, "absolute").values())
+    metrics = comparison.errors(ref + 100, seen, ref, seen, laplace, rhs, free, 1.0)
+    assert metrics["reference_pin_error_turns"] == metrics["raw_max_abs_turns"] == 100
     assert metrics["relative_global_residual"] == metrics["aligned_p95_abs_turns"] == 0
-    assert metrics["relative_dirichlet_residual_without_shift"] == 3
-    zero = comparison.errors(ref * 0, seen, ref * 0, seen, laplace, rhs * 0, np.array([False, True]), 0.0)
+    assert metrics["relative_dirichlet_residual_without_shift"] == 100
+    assert all(comparison.numerical_checks(metrics, "shape").values())
+    assert comparison.numerical_checks(metrics, "absolute") == dict(
+        coverage=True, raw_max=False, pin=False, residual=False
+    )
+    # Even a pin outside the expected observations must have the prescribed stored value.
+    only_free = comparison.errors(ref + [100, 0], free, ref, free, laplace, rhs, free, 1.0)
+    assert comparison.numerical_checks(only_free, "absolute") == dict(
+        coverage=True, raw_max=True, pin=False, residual=True
+    )
+    zero = comparison.errors(ref * 0, seen, ref * 0, seen, laplace, rhs * 0, free, 0.0)
     assert zero["absolute_global_residual"] == 0
     assert zero["relative_global_residual"] is None
+    assert not comparison.numerical_checks(zero, "absolute")["residual"]
+
+
+def test_reference_with_integer_pin_keeps_fractional_free_solution():
+    laplace = sparse.csr_matrix([[1.0, -1.0], [-1.0, 1.0]])
+    solution, _, _ = comparison.solve_reference(laplace, np.array([-0.25, 0.25]), (2,), dict(index_zyx=[0], value=0))
+    np.testing.assert_array_equal(solution, [0, 0.25])

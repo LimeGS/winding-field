@@ -31,6 +31,10 @@ from scipy import sparse
 from scipy.ndimage import map_coordinates
 from scipy.sparse.linalg import cg
 
+MIN_COVERAGE = 0.99
+MAX_FIELD_ERROR_TURNS = 0.01
+MAX_RELATIVE_RESIDUAL = 0.01
+
 
 def read_json(path):
     return json.loads(path.read_bytes())
@@ -147,7 +151,7 @@ def solve_reference(matrix, rhs, shape, anchor):
     x, status = cg(reduced, b, M=sparse.diags(1 / reduced.diagonal()), rtol=1e-11, atol=0.0, maxiter=20000)
     if status:
         raise RuntimeError(f"global SciPy CG did not converge: {status}")
-    full = np.full(len(rhs), anchor["value"])
+    full = np.full(len(rhs), anchor["value"], dtype=np.float64)
     full[free] = x
     return full.reshape(shape), free, float(np.linalg.norm(b))
 
@@ -222,6 +226,7 @@ def errors(values, valid, ref, expected, matrix, rhs, free, scale):
         fraction=float(measured.sum() / expected.sum()),
         median_offset_turns=shift,
         raw_rmse_turns=float(np.sqrt(np.mean(delta**2))),
+        raw_max_abs_turns=float(np.max(np.abs(delta))),
         aligned_p95_abs_turns=float(np.percentile(abs_shape, 95)),
         aligned_rmse_turns=float(np.sqrt(np.mean(abs_shape**2))),
         aligned_max_abs_turns=float(abs_shape.max()),
@@ -229,6 +234,29 @@ def errors(values, valid, ref, expected, matrix, rhs, free, scale):
         absolute_global_residual=residual,
         relative_global_residual=residual / scale if scale else None,
         relative_dirichlet_residual_without_shift=dirichlet_residual / scale if scale else None,
+    )
+
+
+def numerical_checks(outcome, mode):
+    checks = dict(coverage=outcome["fraction"] >= MIN_COVERAGE)
+    if mode == "absolute":
+        checks["raw_max"] = outcome["raw_max_abs_turns"] <= MAX_FIELD_ERROR_TURNS
+        checks["pin"] = abs(outcome["reference_pin_error_turns"]) <= MAX_FIELD_ERROR_TURNS
+        residual = outcome["relative_dirichlet_residual_without_shift"]
+    elif mode == "shape":
+        checks["p95"] = outcome["aligned_p95_abs_turns"] <= MAX_FIELD_ERROR_TURNS
+        residual = outcome["relative_global_residual"]
+    else:
+        raise ValueError(f"unknown numerical comparison mode: {mode}")
+    checks["residual"] = residual is not None and residual <= MAX_RELATIVE_RESIDUAL
+    return checks
+
+
+def add_acceptance_argument(parser):
+    parser.add_argument(
+        "--require",
+        choices=("shape", "absolute"),
+        help="exit unsuccessfully if any route or sweep budget misses the selected numerical gate",
     )
 
 
@@ -347,6 +375,8 @@ def main(args):
     settings.update(field_prior=str(prior), field_prior_calibration="inherit")
     matrix, rhs, expected, pairs = reference_system(source, args.fibre_weight)
     comparison = {}
+    require = getattr(args, "require", None)
+    mode = require or "shape"
     reference = None
     first_anchor = None
     annotations = read_json(args.annotations) if args.annotations else None
@@ -368,11 +398,7 @@ def main(args):
             if not stored.read([0, 0, 0], shape)[1].all():
                 raise ValueError("global residual needs a fully stored field")
         outcome = errors(values, valid, reference, expected, matrix, rhs, free, scale)
-        checks = dict(
-            coverage=outcome["fraction"] >= 0.99,
-            p95=outcome["aligned_p95_abs_turns"] <= 0.01,
-            residual=outcome["relative_global_residual"] is not None and outcome["relative_global_residual"] <= 0.01,
-        )
+        checks = numerical_checks(outcome, mode)
         outcome.update(criterion=checks, pass_numerical=all(checks.values()))
         if annotations:
             outcome["physical"] = surface_errors(values, valid, meta, annotations)
@@ -451,8 +477,21 @@ def main(args):
         roi_zyx=[meta["roi_lo_zyx"], meta["roi_hi_zyx"]],
         code=sources(args.cli_source_archive),
         input_hashes={name: digest(source / name) for name in ["PREPARED.json", "FIBRES.json", "fibres/fibres.sqlite"]},
-        criteria=dict(min_observation_coverage=0.99, max_aligned_p95_turns=0.01, max_global_residual=0.01),
-        residual="all stored fine voxels shifted to common exact gauge; free rows / norm of fixed-eliminated RHS",
+        criteria=dict(
+            mode=mode,
+            required=require is not None,
+            min_observation_coverage=MIN_COVERAGE,
+            max_global_residual=MAX_RELATIVE_RESIDUAL,
+            **(
+                {"max_aligned_p95_turns": MAX_FIELD_ERROR_TURNS}
+                if mode == "shape"
+                else {"max_raw_error_turns": MAX_FIELD_ERROR_TURNS, "max_abs_pin_error_turns": MAX_FIELD_ERROR_TURNS}
+            ),
+        ),
+        residual=(
+            "Free rows over the fixed-eliminated RHS norm. Shape shifts all stored values to the reference pin. "
+            "Absolute uses the stored free values and the prescribed pin."
+        ),
         shape_zyx=shape.tolist(),
         spacing_um=pitch,
         shape_gauge="subtract one median on common observations",
@@ -478,6 +517,7 @@ def main(args):
     )
     write_json(out / "comparison.json", summary)
     print(json.dumps(summary, indent=2))
+    return int(require is not None and not all(route["pass_numerical"] for route in comparison.values()))
 
 
 if __name__ == "__main__":
@@ -500,4 +540,5 @@ if __name__ == "__main__":
     parser.add_argument("--fibre-weight", type=float, default=1)
     parser.add_argument("--rtol", type=float, default=1e-7)
     parser.add_argument("--maxiter", type=int, default=12000)
-    main(parser.parse_args())
+    add_acceptance_argument(parser)
+    raise SystemExit(main(parser.parse_args()))

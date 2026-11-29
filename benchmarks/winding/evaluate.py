@@ -198,8 +198,14 @@ def load_inputs(args):
     invalid = ~np.isfinite(field)
     if (invalid if support is None else invalid & support).any():
         raise ValueError("nonfinite field values in declared support")
+    candidate_dtype = str(field.dtype)
     if field.dtype.kind != "f":
         field = field.astype(float)
+    elif field.dtype.itemsize == 2:
+        # SciPy does not interpolate binary16. All stored binary16 values are exact in binary32.
+        field = field.astype(np.float32)
+    elif field.dtype.itemsize not in (4, 8):
+        raise ValueError(f"unsupported floating-point candidate dtype: {candidate_dtype}")
     for name, path in [
         ("case", args.case),
         ("field", args.field),
@@ -234,6 +240,8 @@ def load_inputs(args):
         source_sha256={str(p): bench.sha256(p) for p in sources},
         environment=dict(python=platform.python_version(), numpy=np.__version__, scipy=scipy.__version__),
         producer_invoked=False,
+        candidate_dtype=candidate_dtype,
+        interpolation_dtype=str(field.dtype),
         candidate_solver_receipt=meta.get("solver"),
         synthetic=case.get("synthetic", False),
     )

@@ -15,8 +15,8 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
-from certificate_chunks import frozen_rows, owner_problems
-from certificate_inputs import grid_rows, node, rational, sha256, unique_keys
+from certificate_chunks import certify_owners, frozen_rows
+from certificate_inputs import grid_rows, ieee_rational, node, rational, require_ieee_arithmetic, sha256, unique_keys
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT.parent / "src"))
@@ -40,6 +40,7 @@ def checkpoint_field(root, destination, expected_digest=None):
     """Read the same decoded numbers as BlockStore while holding its writer lease."""
     from field_store import BlockStore
 
+    require_ieee_arithmetic()
     manifest_path = root / "CHECKPOINT.json"
     raw = manifest_path.read_bytes()
     if expected_digest is not None and hashlib.sha256(raw).hexdigest() != expected_digest:
@@ -121,9 +122,7 @@ def minimizing_witness(size, anchors, rows):
     return out
 
 
-def certificate(
-    spec, array, budget, witness, field_limit=None, optimum=None, legacy=False, residual=False, *, allow_empty=False
-):
+def certificate(spec, array, budget, witness, field_limit=None, optimum=None, legacy=False, residual=False):
     dims = spec["shape_zyx"]
     if not isinstance(dims, list) or len(dims) != 3 or any(type(d) is not int or d <= 0 for d in dims):
         raise ValueError("expected three positive ZYX dimensions")
@@ -171,7 +170,7 @@ def certificate(
                 for i, c in right.items():
                     delta[i] = delta.get(i, 0) - c
                 rows.append(({i: c for i, c in sorted(delta.items()) if c}, lt - rt, lw * rw / mass))
-    if not allow_empty and not any(c and w for c, _, w in rows) and len(anchors) != size:
+    if not any(c and w for c, _, w in rows) and len(anchors) != size:
         raise ValueError("unconstrained volume without positive observations")
     if set(spec) - {"shape_zyx", "anchors", "observations", "sources"}:
         raise ValueError("unrecognized problem keys")
@@ -184,7 +183,7 @@ def certificate(
         terms = lean_list(f"({i}, {int(c * scale)})" for i, c in coeffs.items())
         entries.append(f"⟨{weight}, coeff {terms}, {int(target * scale)}⟩")
 
-    candidate = field_literal([Fraction.from_float(float(v)) for v in array.flat])
+    candidate = field_literal([ieee_rational(v) for v in array.flat])
     fixed = field_literal([anchors.get(i, Fraction(0)) for i in range(size)])
     n = int(size)
     module = "ResidualAccuracy" if residual else "DualBound"
@@ -349,7 +348,7 @@ def robust_certificate(spec, array, limit, witness):
     if not isinstance(witness["reference"], list) or len(witness["reference"]) != size:
         raise ValueError("reference must provide an exact value for every node")
     reference = [rational(v) for v in witness["reference"]] + centers("reference_centers")
-    candidate = [Fraction.from_float(float(v)) for v in array.flat] + centers("candidate_centers")
+    candidate = [ieee_rational(v) for v in array.flat] + centers("candidate_centers")
     n = size + len(groups)
     fixed = field_literal([anchors.get(i, Fraction(0)) for i in range(n)])
     scaled_limit = limit * scale**2 * weight_scale
@@ -432,7 +431,7 @@ def arrival_certificate(spec, array, limit):
     if known != np.flatnonzero(np.isfinite(array.ravel())).tolist():
         raise ValueError("candidate finite mask differs from the arrival witness")
     observed = [
-        Fraction.from_float(float(v)) + offset if np.isfinite(v) else Fraction(0)
+        ieee_rational(v) + offset if np.isfinite(v) else Fraction(0)
         for v, offset in zip(array.flat, offsets, strict=True)
     ]
     ray_rows = []
@@ -646,27 +645,7 @@ def verify(args, work):
             raise ValueError("owner proofs require the complete declared ZYX volume")
         block_nodes = args.block_nodes or 64
         row_file = frozen_rows(spec["rows_file"], args.spec.parent, work) if "rows_file" in spec else None
-        proofs = work / "owners"
-        proofs.mkdir()
-        inventory = work / "owners.jsonl"
-        count = 0
-        with inventory.open("w") as listing:
-            for lo, hi, local, candidate in owner_problems(spec, array, work, block_nodes, source=row_file):
-                script = proofs / f"{lo:016d}.lean"
-                script.write_text(certificate(local, candidate, None, None, allow_empty=True))
-                run = subprocess.run(
-                    ["lake", "env", "lean", "-DwarningAsError=true", str(script)],
-                    cwd=PROJECT,
-                    capture_output=True,
-                    text=True,
-                )
-                if run.returncode:
-                    receipt["failed_owner"] = [lo, hi]
-                    break
-                listing.write(json.dumps({"lo": lo, "hi": hi, "sha256": sha256(script)}) + "\n")
-                count += 1
-        receipt.update(owner_count=count, block_nodes=block_nodes, proof_sha256=sha256(inventory))
-        attachments = [("owners.jsonl", inventory), *((f"owners/{p.name}", p) for p in sorted(proofs.iterdir()))]
+        run, attachments = certify_owners(spec, array, work, block_nodes, row_file, PROJECT, receipt)
     else:
         script = work / "Field.lean"
         if receipt.get("property") == "arrival_max_error":

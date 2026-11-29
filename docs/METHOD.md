@@ -66,13 +66,27 @@ $u$ adds $1/u$ to the path. With $N_F$ free nodes,
 $E=e^T r\le \sqrt{N_F}\,\|e\|_\infty\|r\|_2$, hence
 $\|e\|_\infty\le R\sqrt{N_F}\|r\|_2$. A positive reference floor at every
 node gives the additional bound $\|r\|_2/\min u$. Absolute constraint rows
-can fix the level themselves. The built-in solver recognizes a positive-weight
-row whose coefficient sum exceeds its roundoff allowance in magnitude, or
-two positive-weight rows of one group whose sum intervals are disjoint. It
-uses these witnesses together with the same grid paths. Difference rows and
-equal-sum consensus rows preserve the constant mode. A small nonzero response
-can also be classified as numerically zero. When the receipt records
-`gauge.kind="zero"`, the error bound applies to the problem with node zero pinned.
+can fix the level themselves. The built-in solver looks for a positive-weight
+row with a resolvable nonzero coefficient sum, or two positive-weight rows
+in the same consensus group with resolvably different sums. These witnesses
+bound the constant mode together with the grid paths. If neither witness
+resolves the level, it checks the stored binary coefficients for a nonzero
+response before selecting a gauge. An unresolved absolute level raises an
+error. When a shift leaves all positive-weight independent rows and centered
+groups invariant, the solver can pin node zero and report `gauge.kind="zero"`.
+The error bound then applies to that pinned problem.
+
+The physical pair and consensus constructors express each trilinear sample's
+eight binary64 weights in units of $2^{-53}$, assigning the rounding remainder
+to its largest corner so the sum is exactly one. Each weight must stay within
+$8\cdot2^{-53}$ of its original binary64 value and every positive corner must
+survive. A pair with distinct endpoints must retain a nonzero difference.
+For caller-supplied sparse rows, repeated coefficients at the same node must
+sum to an exactly representable binary64 value. These rules let a saved row
+inventory retain the same constant mode when reloaded. The host-side row
+reductions require gradual underflow. A custom Schwarz provider that declares
+shift invariance is responsible for that declaration. In FP32, an asserted
+absolute level must also have a representable witness in the global rows.
 
 The optional check first measures the free residual from the delivered field
 in float64 (`field_residual_norm`). It then independently encloses that

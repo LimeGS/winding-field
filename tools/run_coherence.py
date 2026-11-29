@@ -36,7 +36,7 @@ from evaluation_split import build_fibre_split, validate_fibre_split, write_fibr
 from field_certification import certify_outputs, configured_plan
 from field_constraints import QuadraticConstraints, solve_with_relations
 from field_topology import build_transversal_inventory, geometry_charts
-from paris_data import black_value, exterior_faces, load_paris_box, sample_source, save_field
+from paris_data import black_mask, black_value, exterior_faces, load_paris_box, sample_source, save_field
 from patch_check import sha256
 
 
@@ -455,25 +455,49 @@ def observations(dataset):
     else:
         target, weights, _, m = load_paris_box(lo, hi, spacing=h, dataset=dataset, shape_zyx=shape)
         fixed = np.full(shape, np.nan, np.float32)
+    if not cache or "exterior_faces" in dataset.get("context", {}):
         declared = exterior_faces(dataset)
+        reads = []
+        interior = [slice(None)] * 3
+        has_black = False
         if declared:
-            reads = []
-            ct = sample_source(dataset, "ct", lo, h, shape, order=0, receipts=reads)
-            black = ct == black_value(dataset)
-            for axis, side in declared:
-                ix = [slice(None)] * 3
-                ix[axis] = side
-                ix = tuple(ix)
-                fixed[ix] = np.where(black[ix], 0.0, fixed[ix])
-            if not np.isfinite(fixed).any():
+            if "ct" not in dataset.get("sources", {}):
+                raise ValueError("declared exterior faces require a CT source to verify the fixed mask")
+            background = black_value(dataset)
+        for axis, side in declared:
+            index = 0 if side == 0 else shape[axis] - 1
+            face = [slice(None)] * 3
+            face[axis] = slice(index, index + 1)
+            face = tuple(face)
+            start = [0, 0, 0]
+            start[axis] = index
+            ct = sample_source(dataset, "ct", lo, h, fixed[face].shape, order=0, receipts=reads, start_zyx=start)
+            black = black_mask(ct, background)
+            has_black |= bool(black.any())
+            if cache:
+                if not np.all(np.where(black, fixed[face] == 0, np.isnan(fixed[face]))):
+                    raise ValueError("cached fixed values differ from declared exterior CT anchors")
+            else:
+                fixed[face] = np.where(black, 0.0, np.nan)
+            # After checking each declared face, exclude it from the remaining volume.
+            previous = interior[axis]
+            interior[axis] = slice(1, previous.stop) if side == 0 else slice(previous.start, -1)
+        if cache and any(not np.isnan(plane).all() for plane in fixed[tuple(interior)]):
+            raise ValueError("cached fixed values outside declared exterior faces")
+        if declared:
+            if not has_black:
                 raise ValueError("declared exterior faces have no black CT anchors")
             m.update(
                 anchor_source_receipts=reads,
+                black_value=background,
                 exterior_authority=dataset["context"]["exterior_authority"],
                 exterior_faces=dataset["context"]["exterior_faces"],
             )
         else:
-            m["exterior_authority"] = "none; numerical node-zero gauge only"
+            m.pop("black_value", None)
+            m.update(
+                exterior_authority="none; numerical node-zero gauge only", exterior_faces=[], anchor_source_receipts=[]
+            )
     m = dict(
         m,
         step=dataset["sheet_step"],
@@ -588,7 +612,7 @@ def continuous_pilot_run(dataset, out, device):
         audit["pair_fibre_ids"],
         parents=[(ref_meta, reference_metadata)],
     )
-    mono, assembled, _, receipt = run_pilot_arrays(
+    _, _, _, receipt = run_pilot_arrays(
         target,
         weights,
         h,
@@ -606,22 +630,19 @@ def continuous_pilot_run(dataset, out, device):
         constraints=pair,
         field_atol_turns=dataset.get("solver", {}).get("field_atol_turns"),
     )
-    scores = {}
-    if assembled is not None:
-        names = (
-            ("assembled", "monolithic")
-            if receipt.get("global_converged", receipt.get("global_residual_converged"))
-            else ("monolithic",)
-        )
-        scores = score_fields(dataset, results, names)
+    passed = receipt["status"] == "PASS"
+    names = ("assembled", "monolithic") if passed else ("monolithic",)
+    scores = score_fields(dataset, results, names) if "monolithic" in receipt["artifacts"] else {}
     return finish(
         out,
         dict(
             cases={
                 "continuous_pilot": dict(
-                    converged=receipt.get("global_residual_converged", False),
+                    converged=passed,
                     status=receipt["status"],
-                    comparison_passed=receipt["status"] == "PASS",
+                    comparison_passed=receipt.get("comparison_passed", False),
+                    global_converged=receipt.get("global_converged", False),
+                    global_residual_converged=receipt.get("global_residual_converged", False),
                     global_relative_residual=receipt["passes"][-1]["global_relative_residual"]
                     if receipt["passes"]
                     else None,
@@ -640,7 +661,7 @@ def arrival_observations(dataset, origin, spacing, target, ct, step):
         sample_source(dataset, "surface", origin, spacing, norms.shape, order=0)
         > dataset["prediction"]["surface_threshold"]
     )
-    black = ct == black_value(dataset)
+    black = black_mask(ct, black_value(dataset))
     contradictory = black & material
     air = black & ~material
     support = ((norms > 1e-6) & ~contradictory) | air

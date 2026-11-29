@@ -31,6 +31,41 @@ def rational(value):
     return Fraction(value)
 
 
+def ieee_rational(value):
+    """Decode a NumPy FP32/FP64 scalar from its bits, even with denormal flushing enabled."""
+    if isinstance(value, np.float32):
+        bits, fraction_bits, exponent_bits = int(value.view(np.uint32)), 23, 8
+    elif isinstance(value, np.float64):
+        bits, fraction_bits, exponent_bits = int(value.view(np.uint64)), 52, 11
+    else:
+        raise ValueError("expected a binary32 or binary64 scalar")
+    exponent_mask = (1 << exponent_bits) - 1
+    exponent = (bits >> fraction_bits) & exponent_mask
+    if exponent == exponent_mask:
+        raise ValueError("cannot decode a nonfinite IEEE value as a rational")
+    significand = bits & ((1 << fraction_bits) - 1)
+    if exponent:
+        significand |= 1 << fraction_bits
+    if bits >> (fraction_bits + exponent_bits):
+        significand = -significand
+    shift = max(exponent, 1) - (exponent_mask // 2) - fraction_bits
+    return Fraction(significand << shift) if shift >= 0 else Fraction(significand, 1 << -shift)
+
+
+def require_ieee_arithmetic():
+    """The checkpoint codec and native AFV endpoint checks use host floating-point operations."""
+    tiny32 = np.array([1], dtype=np.uint32).view(np.float32)
+    tiny64 = np.array([1], dtype=np.uint64).view(np.float64)
+    ulp = 2**-52
+    with np.errstate(under="ignore"):
+        gradual32 = int(tiny32.astype(np.float64).view(np.uint64)[0]) == (1023 - 149) << 52
+        gradual64 = int((tiny64 + tiny64).view(np.uint64)[0]) == 2
+        midpoints = np.array([1.0, 1.0 + ulp, -1.0, -1.0 - ulp]) + np.array([ulp, ulp, -ulp, -ulp]) / 2
+    nearest_even = np.array_equal(midpoints, [1.0, 1.0 + 2 * ulp, -1.0, -1.0 - 2 * ulp])
+    if not (gradual32 and gradual64 and nearest_even):
+        raise ValueError("checkpoint and AFV decoding require gradual underflow and round-to-nearest-even")
+
+
 def node(index, count):
     if type(index) is not int or not 0 <= index < count:
         raise ValueError("node outside the declared flat ZYX grid")
@@ -57,6 +92,7 @@ def afv_observations(directory, source, observations):
     """Bind declared knot pairs to the immutable AFV and account for every fibre ID."""
     from common import iter_fibre_records
 
+    require_ieee_arithmetic()
     if set(source) != {"path", "sha256", "scale_xyz", "offset_xyz", "excluded_ids"}:
         raise ValueError("AFV input requires its identity, coordinate transform and excluded IDs")
     scale = [rational(v) for v in source["scale_xyz"]]
@@ -96,8 +132,7 @@ def afv_observations(directory, source, observations):
                     if key in obs:
                         native = points[node(obs[key], len(points))]
                         row[end + "_xyz"] = [
-                            str(Fraction(float(value)) * a + b)
-                            for value, a, b in zip(native, scale, offset, strict=True)
+                            str(ieee_rational(value) * a + b) for value, a, b in zip(native, scale, offset, strict=True)
                         ]
                 finished.append(row)
     if declared:
@@ -127,7 +162,9 @@ def grid_rows(spec, directory, robust=False, legacy=False):
         raise ValueError("invalid grid origin or spacing")
     targets = load_grid_operand(directory, grid["target"])
     weights = load_grid_operand(directory, grid["weights"])
-    if targets.shape != (*shape, 3) or weights.shape != shape or (weights <= 0).any():
+    # Finite, strictly positive IEEE values have a positive signed bit pattern.
+    signed_bits = np.dtype(f"i{weights.itemsize}").newbyteorder(weights.dtype.byteorder)
+    if targets.shape != (*shape, 3) or weights.shape != shape or (weights.view(signed_bits) <= 0).any():
         raise ValueError("grid operand shape or weight differs from the declared domain")
     observations = []
     for zyx in np.ndindex(shape):
@@ -138,8 +175,8 @@ def grid_rows(spec, directory, robust=False, legacy=False):
             other = tuple(v + (k == axis) for k, v in enumerate(zyx))
             j = int(np.ravel_multi_index(other, shape))
             xyz = 2 - axis
-            t = (Fraction(float(targets[zyx][xyz])) + Fraction(float(targets[other][xyz]))) * spacing[xyz] / 2
-            w = (Fraction(float(weights[zyx])) + Fraction(float(weights[other]))) / 2
+            t = (ieee_rational(targets[zyx][xyz]) + ieee_rational(targets[other][xyz])) * spacing[xyz] / 2
+            w = (ieee_rational(weights[zyx]) + ieee_rational(weights[other])) / 2
             row = {"terms": [[i, -1], [j, 1]], "target": str(-t if legacy else t), "weight": str(w)}
             if robust:
                 row["loss"] = "square"
@@ -217,13 +254,8 @@ def grid_rows(spec, directory, robust=False, legacy=False):
                 point[axis] == (shape[axis] - 1 if last else 0) for axis, last in (faces[face] for face in exterior)
             ):
                 native_point = tuple(indices[i] for indices, i in zip(reversed(ct_axes), point, strict=True))
-                if (
-                    Fraction(
-                        int(intensities[native_point])
-                        if intensities.dtype.kind in "iu"
-                        else float(intensities[native_point])
-                    )
-                    == black
-                ):
+                value = intensities[native_point]
+                intensity = int(value) if intensities.dtype.kind in "iu" else ieee_rational(value)
+                if intensity == black:
                     anchors.append([flat, fixed])
     return observations, anchors

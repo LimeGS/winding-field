@@ -51,6 +51,8 @@ def load_external_reference(
             raise ValueError("external reference physical units differ")
     if meta.get("solver", {}).get("converged") is not True:
         raise ValueError("external reference source solver is not converged")
+    if meta.get("pilot_gate_status", "PASS") != "PASS":
+        raise ValueError("external reference declares a failed pilot gate")
     if meta.get("chart_local_potential"):
         raise ValueError("chart-local potential requires an explicit lifted reference, not scalar smoothing")
     step = exact_positive(meta.get("step", 0), "reference sheet_step") if exact_step else float(meta.get("step", 0))
@@ -728,6 +730,18 @@ def run_pilot_arrays(
                 if not valid_faces:
                     assembly_info["reason"] = "anchor_precision"
             receipt["global_converged"] = assembly_info["converged"]
+            # A failed coarse, monolithic or tile solve has already stopped the run.
+            gates = dict(
+                all_converged=local_converged,
+                mono_p95_below_0_1=metrics["mono_p95_sheets"] < 0.1,
+                raw_overlap_p95_below_0_25=metrics["raw_overlap_p95_sheets"] < 0.25,
+            )
+            comparison_passed = all(gates.values())
+            if accuracy:
+                gates["global_residual_and_field_accuracy"] = receipt["global_converged"]
+            else:
+                gates["global_residual_converged"] = receipt["global_residual_converged"]
+            status = "PASS" if all(gates.values()) else "FAIL"
             receipt["passes"].append(dict(sweep=sweep, **metrics))
             store(
                 f"assembled_sweep_{sweep}",
@@ -736,16 +750,10 @@ def run_pilot_arrays(
                 support="support.npy",
                 support_sha256=receipt.get("support_sha256"),
                 core_ownership="core_ownership.npy",
+                pilot_gate_status=status,
             )
             previous = assembled
-        receipt["gates"] = dict(
-            all_converged=all(i["converged"] for i in receipt["solvers"].values()),
-            mono_p95_below_0_1=metrics["mono_p95_sheets"] < 0.1,
-            raw_overlap_p95_below_0_25=metrics["raw_overlap_p95_sheets"] < 0.25,
-        )
-        if accuracy:
-            receipt["gates"]["global_residual_and_field_accuracy"] = receipt["global_converged"]
-        receipt["status"] = "PASS" if all(receipt["gates"].values()) else "FAIL"
+        receipt.update(gates=gates, comparison_passed=comparison_passed, status=status)
         store(
             "assembled",
             assembled,
@@ -813,7 +821,8 @@ def compare_pilot_outputs(first, second):
     p95 = float(np.percentile(np.abs(delta), 95))
     tail_count = int((np.abs(delta) > 1).sum())
     gates = dict(
-        cases_pass=all(r["status"] == "PASS" for r in receipts),
+        # Previous pilots could report comparison-only PASS without a converged assembled field.
+        cases_pass=all(r["status"] == "PASS" and r.get("global_converged") is True for r in receipts),
         interior_p95_below_0_1=p95 < 0.1,
         no_retile_samples_gt_1_sheet=tail_count == 0,
     )
@@ -937,10 +946,14 @@ def main(argv=None):
     except Exception as exc:
         receipt = dict(status="ERROR", error=dict(stage="input", type=type(exc).__name__, message=str(exc)))
     receipt["command"] = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
-    if args.config is not None:
+    if receipt["status"] != "ERROR":
         from field_certification import certify_configured
 
-        certify_configured(dataset, args.output, ["assembled.npy", "monolithic.npy"], key="pilot_certificate_plan")
+        try:
+            certify_configured(dataset, args.output, ["assembled.npy", "monolithic.npy"], key="pilot_certificate_plan")
+        except Exception as exc:
+            receipt["status"] = "ERROR"
+            receipt["error"] = dict(stage="certification", type=type(exc).__name__, message=str(exc))
     (args.output / "receipt.json").write_text(json.dumps(receipt, indent=2, allow_nan=False) + "\n")
     print(json.dumps(dict(status=receipt["status"], gates=receipt.get("gates"), error=receipt.get("error"))))
     return 0 if receipt["status"] == "PASS" else 2

@@ -23,7 +23,7 @@ from dataset_config import (
     validate_afv,
 )
 from field_solver import solve_field
-from paris_data import black_value, exterior_faces, load_paris_box, sample_source, save_field
+from paris_data import black_mask, black_value, exterior_faces, load_paris_box, sample_source, save_field
 from patch_check import sha256
 from sealed_predict import development_step
 
@@ -37,7 +37,7 @@ def pin_outer_face(fixed, values, axis, side, background=0):
         raise ValueError("invalid face samples")
     sl = [slice(None)] * 3
     sl[axis] = slice(side, side + 1)
-    fixed[tuple(sl)] = np.where(values == background, 0, np.nan)
+    fixed[tuple(sl)] = np.where(black_mask(values, background), 0, np.nan)
 
 
 def _sample_nodal_pairs(runs, fid):
@@ -267,16 +267,16 @@ def main():
         side = 0 if edge == 0 else weights.shape[axis] - 1
         shape = list(weights.shape)
         shape[axis] = 1
-        origin = lo.copy()
-        origin[2 - axis] += side * h[2 - axis]
+        start = [0, 0, 0]
+        start[axis] = side
         receipts = []
-        values = sample_source(dataset, "ct", origin, h, shape, order=0, receipts=receipts)
+        values = sample_source(dataset, "ct", lo, h, shape, order=0, receipts=receipts, start_zyx=start)
         pin_outer_face(fixed, values, axis, side, black_value(dataset))
         faces.append(
             dict(
                 axis_zyx=axis,
                 index=side,
-                black=int((values == black_value(dataset)).sum()),
+                black=int(black_mask(values, black_value(dataset)).sum()),
                 black_value=black_value(dataset),
                 total=values.size,
                 source=receipts,

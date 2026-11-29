@@ -144,6 +144,68 @@ def test_local_and_continuous_pilot_scope(tmp_path):
     assert final["field_atol"] == 1.5 and final["field_error_bound_turns"] <= 1.0
 
 
+@pytest.mark.parametrize("route", ["continuous-pilot", "coarse"])
+@pytest.mark.parametrize(
+    "rtol,budget,noise,comparison,residual,global_ok",
+    [
+        (0.1, 1.0, 0, True, True, True),
+        (0.1, 1e-30, 0, True, True, False),
+        (1e-5, None, 0.01, True, False, False),
+        (0.1, None, 1, False, True, True),
+    ],
+)
+def test_pilot_exit_requires_comparisons_and_assembled_field(
+    tmp_path, monkeypatch, route, rtol, budget, noise, comparison, residual, global_ok
+):
+    import sys
+
+    import run_coherence
+
+    import coarse_reference
+
+    path = arrival_dataset(tmp_path / "inputs")
+    config = json.loads(path.read_text())
+    config["solver"]["rtol"] = rtol
+    config["context"].update(sweeps=1, halo=1)
+    if budget is not None:
+        config["solver"]["field_atol_turns"] = budget
+    if noise:
+        rng = np.random.default_rng(1)
+        shape = tuple(config["grid"]["shape_zyx"])
+        for axis in ("nx", "ny", "nz"):
+            component = noise * rng.normal(size=shape)
+            if noise < 1 and axis == "nx":
+                component += 1
+            np.save(path.parent / f"{axis}.npy", component.astype(np.float32))
+    path.write_text(json.dumps(config))
+    output = tmp_path / "run"
+    args = ["--config", str(path), "--output", str(output), "--device", "cpu"]
+    passed = comparison and global_ok
+    if route == "continuous-pilot":
+        monkeypatch.setattr(sys, "argv", ["run_coherence.py", route, *args])
+        code = run_coherence.main()
+        result = json.loads((output / "RESULTS.json").read_text())
+        case = result["cases"]["continuous_pilot"]
+        assert case["converged"] is passed
+        assert case["global_residual_converged"] is residual and case["global_converged"] is global_ok
+        assert case["comparison_passed"] is comparison
+        assert ("assembled" in result["scores"]) is passed
+        assert "monolithic" in result["scores"]
+        output = output / "pilot"
+    else:
+        ref = path.parent / "reference.npy"
+        code = coarse_reference.main([*args, "--reference-field", str(ref), "--reference-metadata", str(ref) + ".json"])
+    receipt = json.loads((output / "receipt.json").read_text())
+    assert receipt["global_residual_converged"] is residual and receipt["global_converged"] is global_ok
+    assert receipt["comparison_passed"] is comparison
+    assert code == (0 if passed else 2) and receipt["status"] == ("PASS" if passed else "FAIL")
+    saved = json.loads((output / "assembled.npy.json").read_text())
+    assert saved["solver"]["converged"] is global_ok and saved["pilot_gate_status"] == receipt["status"]
+    sweep = json.loads((output / "assembled_sweep_1.npy.json").read_text())
+    assert sweep["pilot_gate_status"] == saved["pilot_gate_status"]
+    assert (output / "assembled.npy").is_file()
+
+
 @pytest.mark.parametrize("budget,passed", [(100, True), (1e-8, False)])
 def test_tile_gate_checks_decoded_whole_field(tmp_path, budget, passed):
     from coarse_reference import run_pilot_arrays

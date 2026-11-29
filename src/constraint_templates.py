@@ -14,15 +14,22 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy.sparse import coo_matrix, csr_matrix
 
-from field_constraints import QuadraticConstraints, _constant_witnesses, checked_integers
+from field_accuracy import declared_float64
+from field_constraints import (
+    QuadraticConstraints,
+    _coalesce_slots,
+    _constant_gauge,
+    _require_gradual_underflow,
+    checked_integers,
+)
 from field_store import BlockStore
-from physical_grid import point_stencils
+from physical_grid import check_pair_resolution, constraint_stencils
 
 
 def _real(value: ArrayLike) -> NDArray[np.float64]:
     if np.iscomplexobj(value):
         raise ValueError("real stencil coefficients required")
-    result = np.asarray(value, np.float64)
+    result = declared_float64(value, "stencil coefficients")
     if not np.isfinite(result).all():
         raise ValueError("finite stencil coefficients required")
     return result
@@ -109,7 +116,8 @@ class StencilConstraints:
     """Immutable fixed-width rows with a single-caller byte-bounded template cache.
 
     Nodes are flat global ZYX indices. Coefficients retain their original slot
-    order (8 for samples, 16 for pairs). Nonnegative group labels eliminate one
+    order in the archive (8 for samples, 16 for pairs). Repeated nodes share
+    one exactly representable coefficient during evaluation. Nonnegative group labels eliminate one
     mean per group; -1 means a plain row. Caller weights already include any
     length/trace normalization. Supply complete groups, including exterior rows.
 
@@ -138,6 +146,7 @@ class StencilConstraints:
         spatial_index_bytes: int = 0,
         template_cache_policy: str = "lru",
     ):
+        _require_gradual_underflow()
         shape = checked_integers(shape_zyx)
         if shape.shape != (3,) or (shape < 1).any() or math.prod(map(int, shape)) > np.iinfo(np.intp).max:
             raise ValueError("invalid stencil grid")
@@ -151,6 +160,12 @@ class StencilConstraints:
         ):
             raise ValueError("invalid stencil node inventory")
         n = len(nodes)
+        original_coefficients = coefficients
+        coefficients = coefficients.copy()
+        for start in range(0, n, 8192):
+            batch = coefficients[start : start + 8192]
+            row, slot = np.nonzero(batch)
+            batch[row, slot] = _coalesce_slots(row, nodes[start + row, slot], batch[row, slot])
         weights = np.broadcast_to(_real(weights), (n,))
         targets = np.broadcast_to(_real(targets), (n,))
         groups = np.full(n, -1, np.int64) if groups is None else checked_integers(groups)
@@ -167,7 +182,11 @@ class StencilConstraints:
             _owned, (nodes, coefficients, weights, targets, groups)
         )
         identity = hashlib.sha256()
-        for array in (shape, self._nodes, self._coeff, self._weights, self._targets, self._groups):
+        self._original_coeff = self._coeff
+        if not np.array_equal(coefficients, original_coefficients):
+            self._original_coeff = _owned(original_coefficients)
+            identity.update(b"exact-repeated-node-reduction-v1")
+        for array in (shape, self._nodes, self._original_coeff, self._weights, self._targets, self._groups):
             identity.update(np.asarray(array.shape, np.int64).tobytes())
             identity.update(array.tobytes())
         self.digest = identity.hexdigest()
@@ -177,7 +196,7 @@ class StencilConstraints:
         self._postings = None
         # Bound construction scratch before allocating any slot-sized index arrays.
         if spatial_index_bytes >= 4096 + self._nodes.size * 64:
-            slots = np.flatnonzero(self._coeff)
+            slots = np.flatnonzero(self._original_coeff)
             values = self._nodes.ravel()[slots]
             order = np.argsort(values, kind="stable")
             self._postings = (_owned(values[order]), _owned(slots[order] // self._nodes.shape[1]))
@@ -190,27 +209,26 @@ class StencilConstraints:
             OrderedDict()
         )
 
-    @cached_property
-    def anchors_constant(self) -> bool:
-        """Whether the original (unrestricted) rows constrain a uniform field shift."""
-        n = len(self._weights)
-        response, magnitude, error = np.empty(n), np.empty(n), np.empty(n)
-        for start in range(0, n, 8192):
-            end = min(start + 8192, n)
-            row, col = np.nonzero(self._coeff[start:end])
-            unique, indices = np.unique(self._nodes[start:end][row, col], return_inverse=True)
-            matrix = csr_matrix((self._coeff[start:end][row, col], (row, indices)), shape=(end - start, len(unique)))
-            matrix.eliminate_zeros()
-            response[start:end] = np.asarray(matrix.sum(axis=1)).ravel()
-            magnitude[start:end] = np.asarray(abs(matrix).sum(axis=1)).ravel()
-            error[start:end] = (np.diff(matrix.indptr) + 2) * np.finfo(float).eps * magnitude[start:end]
+    def constant_gauge(self, precision):
+        """Check the original rows in bounded batches, including shared-node coalescing."""
+
+        def batches():
+            n = len(self._weights)
+            for start in range(0, n, 8192):
+                end = min(start + 8192, n)
+                # Repeated nodes were folded at ingestion. A constant field
+                # has the same value at every remaining slot, regardless of node ID.
+                yield start, csr_matrix(self._coeff[start:end])
+
         groups = self._groups.copy()
         use = groups >= 0
-        unique_groups, groups[use] = np.unique(groups[use], return_inverse=True)
-        _, _, _, plain, first, _ = _constant_witnesses(
-            response, magnitude, error, self._weights, groups, len(unique_groups)
-        )
-        return bool(plain.size or first.size)
+        unique, groups[use] = np.unique(groups[use], return_inverse=True)
+        return _constant_gauge(batches, self._weights, groups, len(unique), precision)
+
+    @cached_property
+    def anchors_constant(self) -> bool:
+        """Whether the unrestricted rows resolve a uniform offset in binary64."""
+        return self.constant_gauge(np.float64)
 
     def _coupled_batches(self, visits, chunk):
         """Colours where an active independent row or consensus group touches two owned cores.
@@ -267,7 +285,7 @@ class StencilConstraints:
                 np.savez_compressed(
                     stream,
                     nodes=self._nodes,
-                    coefficients=self._coeff,
+                    coefficients=self._original_coeff,
                     shape_zyx=np.array(self.shape, np.int64),
                     weights=self._weights,
                     targets=self._targets,
@@ -332,11 +350,11 @@ class StencilConstraints:
     ) -> "StencilConstraints":
         if np.asarray(a_xyz).shape != np.asarray(b_xyz).shape:
             raise ValueError("pair endpoints differ")
-        a, wa, va = point_stencils(a_xyz, origin_xyz, spacing_xyz, shape_zyx)
-        b, wb, vb = point_stencils(b_xyz, origin_xyz, spacing_xyz, shape_zyx)
+        a, wa, va = constraint_stencils(a_xyz, origin_xyz, spacing_xyz, shape_zyx)
+        b, wb, vb = constraint_stencils(b_xyz, origin_xyz, spacing_xyz, shape_zyx)
         if not (va.all() and vb.all()):
             raise ValueError("pair outside physical grid support")
-        return cls(
+        result = cls(
             np.concatenate([a, b], axis=1),
             np.concatenate([wa, -wb], axis=1),
             shape_zyx,
@@ -346,6 +364,8 @@ class StencilConstraints:
             spatial_index_bytes=spatial_index_bytes,
             template_cache_policy=template_cache_policy,
         )
+        check_pair_resolution(a_xyz, b_xyz, ~(result._coeff != 0).any(axis=1))
+        return result
 
     @classmethod
     def consensus(
@@ -362,7 +382,7 @@ class StencilConstraints:
         spatial_index_bytes: int = 0,
         template_cache_policy: str = "lru",
     ) -> "StencilConstraints":
-        nodes, coefficients, valid = point_stencils(points_xyz, origin_xyz, spacing_xyz, shape_zyx)
+        nodes, coefficients, valid = constraint_stencils(points_xyz, origin_xyz, spacing_xyz, shape_zyx)
         if not valid.all():
             raise ValueError("sample outside physical grid support")
         return cls(
@@ -379,7 +399,7 @@ class StencilConstraints:
     def _build(self, lo, hi):
         if self._postings is None:
             candidates = None
-            candidate_nodes, candidate_coeff = self._nodes, self._coeff
+            candidate_nodes, candidate_coeff = self._nodes, self._original_coeff
         else:
             values, postings = self._postings
             # One sorted run of flat indices per (z, y) line of the box: the rows that can
@@ -391,7 +411,7 @@ class StencilConstraints:
             counts = b - a
             starts = np.repeat(a - np.cumsum(counts) + counts, counts)
             candidates = np.unique(postings[starts + np.arange(int(counts.sum()))])
-            candidate_nodes, candidate_coeff = self._nodes[candidates], self._coeff[candidates]
+            candidate_nodes, candidate_coeff = self._nodes[candidates], self._original_coeff[candidates]
         coords = np.array(np.unravel_index(candidate_nodes.ravel(), self.shape)).T.reshape(*candidate_nodes.shape, 3)
         inside = ((coords >= lo) & (coords < hi)).all(-1) & (candidate_coeff != 0)
         touched = inside.any(1)

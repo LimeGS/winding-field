@@ -12,6 +12,7 @@ import numpy as np
 
 from common import arclength, decode_lasagna_normals, load_fibers
 from dataset_config import artifact_path, native_to_world, observation_recipe, open_source, validate_afv
+from field_accuracy import _require_gradual_underflow
 from patch_check import sha256
 from physical_grid import _node_indices, _read_crop, _sample_axes, _source_crop, grid_shape, sample_volume
 
@@ -217,7 +218,7 @@ def contiguous_inside(points, lo, hi):
     return [points[a:b] for a, b in zip(np.flatnonzero(borders == 1), np.flatnonzero(borders == -1)) if b - a >= 2]
 
 
-def sample_source(dataset, name, origin, spacing, shape, *, order=1, receipts=None):
+def sample_source(dataset, name, origin, spacing, shape, *, order=1, receipts=None, start_zyx=(0, 0, 0)):
     source = dataset["sources"][name]
     if source["frame"] != dataset["frame"]:
         raise ValueError("source and dataset frames differ")
@@ -230,6 +231,8 @@ def sample_source(dataset, name, origin, spacing, shape, *, order=1, receipts=No
         source["origin_xyz"],
         order=order,
         receipts=receipts,
+        dtype=None if name == "ct" and order == 0 else np.float32,
+        start_zyx=start_zyx,
     )
     if receipts is not None:
         receipts[-1].update(url=source["path"], frame=source["frame"], source_origin_xyz=source["origin_xyz"])
@@ -240,9 +243,33 @@ def sample_source(dataset, name, origin, spacing, shape, *, order=1, receipts=No
 
 def black_value(dataset):
     value = dataset.get("context", {}).get("black_value", 0)
-    if type(value) not in (int, float) or not np.isfinite(value):
+    if type(value) not in (int, float) or (type(value) is float and not np.isfinite(value)):
         raise ValueError("black_value must be a finite numeric CT value")
     return value
+
+
+def black_mask(values, background):
+    """Match the declared numeric code without rounding either side to fit."""
+    _require_gradual_underflow()
+    if isinstance(background, np.generic):
+        background = background.item()
+    if values.dtype.kind in "biu":
+        integer = int(background)
+        limits = (0, 1) if values.dtype.kind == "b" else (np.iinfo(values.dtype).min, np.iinfo(values.dtype).max)
+        if integer != background or not limits[0] <= integer <= limits[1]:
+            return np.zeros(values.shape, bool)
+        return values == values.dtype.type(integer)
+
+    # NumPy can cast a scalar to the array dtype before comparing; e.g. an
+    # FP32 zero would then match a tiny, nonzero FP64 background declaration.
+    try:
+        with np.errstate(over="ignore", under="ignore"):
+            code = values.dtype.type(background)
+    except OverflowError:
+        return np.zeros(values.shape, bool)
+    if not np.isfinite(code) or code.as_integer_ratio() != background.as_integer_ratio():
+        return np.zeros(values.shape, bool)
+    return values == code
 
 
 def exterior_faces(dataset):

@@ -342,7 +342,7 @@ def test_declared_candidate_support_cannot_be_omitted_or_replaced(case, problem)
     assert not (case["root"] / "run/SUMMARY.json").exists()
 
 
-@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
 def test_interpolation_verification_accounts_for_float32_output_rounding(case, dtype):
     # Same nodal values, a fractional sample, and a harmless gauge offset.
     field = np.broadcast_to((1000 + np.arange(80) / 30).astype(np.float32), (5, 6, 80)).astype(dtype)
@@ -350,7 +350,24 @@ def test_interpolation_verification_accounts_for_float32_output_rounding(case, d
     meta = json.loads(case["metadata"].read_text())
     meta.update(origin_xyz=[-0.25, 0, 0], field_sha256=sha256(case["field"]))
     case["metadata"].write_text(json.dumps(meta))
-    assert evaluator().main(arguments(case)) == 0
+    m = evaluator()
+    assert m.main(arguments(case, "check") + ["--check-only"]) == 0
+    assert m.main(arguments(case)) == 0
+    receipt = json.loads((case["root"] / "run/PREFLIGHT.json").read_text())
+    assert receipt["candidate_dtype"] == np.dtype(dtype).name
+    assert receipt["interpolation_dtype"] == ("float32" if dtype is np.float16 else np.dtype(dtype).name)
+    if dtype is np.float16:
+        # The FP32 scoring path must see exactly the values that survived binary16 storage.
+        np.save(case["field"], field.astype(np.float32))
+        meta.update(field_sha256=sha256(case["field"]))
+        case["metadata"].write_text(json.dumps(meta))
+        assert m.main(arguments(case, "promoted")) == 0
+        with (
+            np.load(case["root"] / "run/predictions.npz") as actual,
+            np.load(case["root"] / "promoted/predictions.npz") as expected,
+        ):
+            for name in expected.files:
+                np.testing.assert_array_equal(actual[name], expected[name])
 
 
 def test_independent_interpolation_still_rejects_real_disagreement(case, monkeypatch):

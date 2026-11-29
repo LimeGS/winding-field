@@ -423,3 +423,58 @@ def test_offset_from_distant_observations_survives_coarse_and_chunk_boundaries(t
     assert meta["identity"]["boundary"] == "natural-constraint-offset"
     assert seen["global_converged"] and seen["final_residual"]["anchors"] == 0
     np.testing.assert_allclose(W, 3, rtol=0, atol=2e-12)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("dtype,epsilon", [("float32", 2**-25), ("float64", 2**-52)])
+def test_global_offset_must_be_resolvable_before_a_block_checkpoint(tmp_path, dtype, epsilon, grouped):
+    from block_solver import solve_blocks
+
+    shape = (1, 1, 6)
+    nodes = [[0, 5], [5, 0]] if grouped else [[0, 5]]
+    coeff = [[1, 0], [1, epsilon]] if grouped else [[1, -1 + epsilon]]
+    rows = StencilConstraints(nodes, coeff, shape, groups=[3, 3] if grouped else None, targets=1)
+    root = tmp_path / "unresolved"
+    with pytest.raises(ValueError, match="absolute constraint gauge"):
+        solve_blocks(
+            root,
+            shape,
+            3,
+            {"case": "unresolved global gauge"},
+            lambda lo, hi: pytest.fail("gauge must be decided before reading observations"),
+            origin_xyz=(0, 0, 0),
+            spacing_xyz=(1, 1, 1),
+            order=[(0, 0, 0), (0, 0, 1)],
+            dtype=dtype,
+            constraints=rows,
+            verify_final_residual=True,
+        )
+    assert not (root / "CHECKPOINT.json").exists()
+
+
+def test_callback_positive_declaration_must_survive_narrowing_before_any_block(tmp_path):
+    from block_solver import solve_blocks
+
+    shape = (1, 1, 6)
+    stencil = StencilConstraints([[0, 5]], [[1, -1 + 2**-25]], shape, targets=1)
+
+    def provider(lo, hi, read):
+        return stencil.restrict(lo, hi, read)
+
+    provider.anchors_constant = stencil.anchors_constant
+    assert provider.anchors_constant
+    root = tmp_path / "lost-provider-gauge"
+    with pytest.raises(ValueError, match="absolute constraint gauge"):
+        solve_blocks(
+            root,
+            shape,
+            3,
+            {"case": "narrowed callback"},
+            lambda *_: pytest.fail("no observations needed"),
+            origin_xyz=(0, 0, 0),
+            spacing_xyz=(1, 1, 1),
+            order=[(0, 0, 0), (0, 0, 1)],
+            constraints=provider,
+            dtype="float32",
+        )
+    assert not root.exists()

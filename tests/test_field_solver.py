@@ -563,3 +563,61 @@ def test_strict_inputs_must_be_exactly_readable_in_binary64(solver, fixed):
         np.zeros((*shape, 3)), np.ones(shape), fixed=[[[2**53 + 2, np.nan]]], dtype="float64", field_atol=1
     )
     assert checked["max_anchor_error"] == 0
+
+
+@pytest.mark.parametrize("field_atol", [None, 1e-9])
+def test_near_cancelling_absolute_row_cannot_add_a_zero_pin(solver, field_atol):
+    from scipy.sparse import csr_matrix
+
+    from field_constraints import QuadraticConstraints
+
+    # The true zero-energy field is constant 2**52. A pin at zero changes
+    # the optimum to [0, about -0.5] and used to pass even a field-error check.
+    rows = QuadraticConstraints(csr_matrix([[1, -1 + 2**-52]]), targets=1)
+    with pytest.raises(ValueError, match="absolute constraint gauge"):
+        solver.solve_field(
+            np.zeros((1, 1, 2, 3)), np.ones((1, 1, 2)), constraints=rows, dtype="float64", field_atol=field_atol
+        )
+
+
+def test_unresolved_group_difference_compares_coefficients_before_rounding():
+    from scipy.sparse import csr_matrix
+
+    from field_constraints import QuadraticConstraints
+
+    rows = QuadraticConstraints(csr_matrix([[1, 0], [1, 2**-54]]), groups=[7, 7], weights=[0.5, 2.0])
+    assert np.array_equal(rows.matrix @ np.ones(2), [1.0, 1.0])
+    with pytest.raises(ValueError, match="absolute constraint gauge"):
+        _ = rows.anchors_constant
+    relative = QuadraticConstraints(rows.matrix, groups=rows.groups, weights=[0, 2.0])
+    assert not relative.anchors_constant
+
+
+def test_normal_curvature_underflow_cannot_supply_a_gauge(solver):
+    from scipy.sparse import csr_matrix
+
+    from field_constraints import QuadraticConstraints
+
+    rows = QuadraticConstraints(csr_matrix([[1e-200, 0]]), targets=1e-200)
+    with pytest.raises(ValueError, match="absolute constraint gauge"):
+        solver.solve_field(np.zeros((1, 1, 2, 3)), np.ones((1, 1, 2)), constraints=rows, dtype="float64")
+
+
+def test_hard_anchor_permits_an_unresolved_secondary_observation(solver):
+    from scipy.sparse import csr_matrix
+
+    from field_constraints import QuadraticConstraints
+
+    shape = (1, 1, 2)
+    k = -1 + 2**-52
+    rows = QuadraticConstraints(csr_matrix([[1, k]]), targets=1)
+    field, info = solver.solve_field(
+        np.zeros((*shape, 3)),
+        np.ones(shape),
+        constraints=rows,
+        fixed=np.array([0, np.nan]).reshape(shape),
+        dtype="float64",
+        field_atol=1e-10,
+    )
+    assert info["gauge"] == {"kind": "fixed", "count": 1} and info["converged"]
+    np.testing.assert_allclose(field.ravel(), [0, k / (1 + k * k)], rtol=0, atol=info["field_error_bound"])

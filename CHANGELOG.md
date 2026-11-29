@@ -6,6 +6,18 @@ versions follow the GitHub releases.
 ## [Unreleased]
 
 ### Fixed
+- Continuous and standalone tile pilots require every comparison and the assembled
+  field's global convergence criteria to pass before returning success.
+- Exterior CT anchors use native nearest-neighbour intensities, including 64-bit codes.
+  A cache with declared exterior faces must match those boundary conditions.
+- An unresolved absolute observation raises an error when the solver needs a gauge.
+  Built-in difference and consensus constraints preserve the uniform shift.
+- The frozen evaluator scores FP16 fields. The Schwarz/tiles benchmark accepts
+  `--require absolute` to gate the raw field, pin and unshifted residual.
+- Per-owner exact quadratic certificates now include a kernel-checked global
+  minimum theorem tied to the saved values, declared rows, anchors and partition.
+  The verifier reads saved IEEE field values from their bit patterns, including
+  subnormals.
 - Exact grid samples use only contributing corners. AFV fibres validate block continuity.
   Hemisphere directors preserve off-seam components across crops. Both arrival routes
   honor CT/material conflicts and CT sources declare how missing chunks are interpreted.

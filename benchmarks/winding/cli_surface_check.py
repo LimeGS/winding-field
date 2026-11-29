@@ -81,7 +81,7 @@ def test_analytic_planes_through_real_field_and_overlap_merge(tmp_path):
         ),
     )
     out = tmp_path / "result"
-    comparison.main(
+    status = comparison.main(
         argparse.Namespace(
             prepared=prepared,
             output=out,
@@ -95,10 +95,13 @@ def test_analytic_planes_through_real_field_and_overlap_merge(tmp_path):
             fibre_weight=1,
             annotations=annotations,
             cli_source_archive=None,
+            require="absolute",
         )
     )
     result = comparison.read_json(out / "comparison.json")
+    assert status == 0 and result["criteria"]["mode"] == "absolute"
     for mode in ("schwarz-4", "tiles"):
+        assert result["comparison"][mode]["pass_numerical"]
         physical = result["comparison"][mode]["physical"]
         assert physical["total_samples"] == physical["crossings_covered"] == len(samples)
         assert physical["winding_class_mismatches"] == 0

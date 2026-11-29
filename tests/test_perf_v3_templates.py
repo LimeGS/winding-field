@@ -18,7 +18,7 @@ def equal(a, b):
 @pytest.mark.parametrize("budget", [0, 1, 100000])
 def test_index_original_slots_group_zero_exterior_and_half_open_boxes(budget):
     nodes = [[0, 0, 23], [59, 59, 59], [1, 2, 3], [32, 33, 34], [59, 0, 0]]
-    coeff = [[1, -1, 0], [0.1, 0.2, 0.3], [0, 0, 0], [1, -1, 1], [1, 0, 0]]
+    coeff = [[1, -1, 0], [0.125, 0.25, 0.375], [0, 0, 0], [1, -1, 1], [1, 0, 0]]
     kwargs = dict(groups=[0, 0, -1, -1, -1], targets=[3, 4, 5, 6, 7], weights=[0, 2, 3, 4, 5])
     scan = StencilConstraints(nodes, coeff, (3, 4, 5), **kwargs)
     indexed = StencilConstraints(nodes, coeff, (3, 4, 5), spatial_index_bytes=budget, cache_bytes=100000, **kwargs)

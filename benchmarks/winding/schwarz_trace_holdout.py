@@ -159,6 +159,7 @@ def main():
     parser.add_argument("--count", type=int, default=6)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--schwarz-sweeps", type=int, nargs="+", default=[8])
+    routes.add_acceptance_argument(parser)
     args = parser.parse_args()
     source, out = args.prepared.resolve(), args.output.resolve()
     meta = routes.read_json(source / "PREPARED.json")
@@ -181,8 +182,9 @@ def main():
         maxiter=12000,
         annotations=None,
         cli_source_archive=args.cli_source_archive,
+        require=args.require,
     )
-    routes.main(options)
+    route_status = routes.main(options)
     comparison = routes.read_json(result_dir / "comparison.json")
     # Check the DB physically present in every input, including the coarsest prior and both tile fits.
     copies = sorted(result_dir.glob("**/fibres/fibres.sqlite"))
@@ -224,7 +226,8 @@ def main():
         scores=score_fields(runs, meta, training, held),
     )
     routes.write_json(out / "trace_holdout.json", report)
+    return route_status
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

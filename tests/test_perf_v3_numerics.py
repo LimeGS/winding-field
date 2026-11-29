@@ -28,7 +28,7 @@ def rows_for(shape, mode="mixed"):
     # Duplicate coordinates, a wholly exterior/empty row, and a zero-mass group.
     matrix = coo_matrix(
         (
-            [0.3, 0.7, -1, 1, -1, 1, -1, 1, -1, 0.5],
+            [0.25, 0.75, -1, 1, -1, 1, -1, 1, -1, 0.5],
             ([0, 0, 0, 1, 1, 2, 2, 3, 3, 5], [0, 0, n - 1, 2, 3, 1, 4, 0, 4, 3]),
         ),
         shape=(6, n),

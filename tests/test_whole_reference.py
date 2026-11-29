@@ -336,3 +336,33 @@ def test_whole_reference_identifies_the_fibres_fitted_for_each_mode(paris_inputs
     assert fit["split_assignment_sha256"] == split["manifest_sha256"]
     assert fit["afv_sha256"] == sha256(paris_inputs.afv)
     assert contributors == {r["fibre_id"] for r in split["fibres"] if r["split"] == "train"}
+
+
+def test_whole_reference_face_receipts_count_only_native_black(paris_inputs, run_global):
+    from conftest import CTB
+
+    ct = paris_inputs.volumes[CTB + "/5"].astype(np.float64)
+    ct[0, 0, 0] = 1e-50
+    paris_inputs.volumes[CTB + "/5"] = ct
+    out = run_global("exact-background")
+    mask = np.load(out / "outer_anchor_mask.npy")
+    assert not mask[0, 0, 0] and mask.sum() == 53
+    faces = json.loads((out / "config.json").read_text())["faces"]
+    assert all(f["black"] == f["total"] - (f["index"] == 0) for f in faces)
+
+
+def test_whole_reference_max_face_keeps_parent_index_at_nearest_tie(paris_inputs, run_global):
+    from conftest import CTB
+
+    config = paris_inputs.raw_config
+    config["grid"]["origin_xyz"][0] = np.nextafter(16.0, 0)
+    config["grid"]["shape_zyx"][2] = 4
+    config["context"]["exterior_faces"] = ["x_max"]
+    config["sources"]["ct"]["spacing_xyz"][0] = 128
+    ct = paris_inputs.volumes[CTB + "/5"]
+    ct[:, :, 1:] = 255
+    output = run_global("affine-face")
+    mask = np.load(output / "outer_anchor_mask.npy")
+    assert mask.shape == (3, 4, 4) and mask[:, :, -1].all() and not mask[:, :, :-1].any()
+    face = json.loads((output / "config.json").read_text())["faces"][0]
+    assert face["black"] == 12 and face["source"][0]["crop_hi_zyx"][2] == 1

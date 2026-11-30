@@ -728,9 +728,14 @@ class BlockStore:
     def _encode(array, exact):
         required = array[exact] if exact is not None else np.empty(0, np.float64)
         with np.errstate(over="ignore", invalid="ignore"):
-            offsets = [np.float64(array.mean())]
+            mean = np.float64(array.mean())
+            offsets = [mean]
             if required.size:
-                offsets.append(required[0])
+                # An anchor plus a float32 step toward the mean keeps the deltas as small as the
+                # mean's do, so precision is not lost when the mean itself cannot restore the anchor.
+                anchor = required[0]
+                offsets.append(anchor + np.float64(np.float32(mean - anchor)))
+                offsets.append(anchor)
             for offset in offsets:
                 delta = (array - offset).astype(np.float32)
                 restored = delta.astype(np.float64) + offset

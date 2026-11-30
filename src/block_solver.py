@@ -634,6 +634,10 @@ def solve_blocks(
         )
         if guard_requested:
             problem["decoded_local_energy_revision"] = 1
+        # Revision 2: a chunk holding an exact anchor stores its float32 deltas about the anchor
+        # moved toward the chunk mean, not about the anchor itself. Older checkpoints would mix
+        # both encodings on resume, so they start over.
+        problem["checkpoint_codec_revision"] = 2
         # Old checkpoints can contain local updates and coarse corrections made with
         # stored values at exterior anchors, or residual ratios with moving denominators.
         if constraints is not None and (

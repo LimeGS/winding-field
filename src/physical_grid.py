@@ -82,8 +82,9 @@ def constraint_stencils(xyz, origin_xyz, spacing_xyz, shape_zyx, support=None):
     nodes, weights, valid = point_stencils(xyz, origin_xyz, spacing_xyz, shape_zyx, support)
     scale = 2**53
     units = np.rint(weights * scale).astype(np.int64)
-    if np.any((weights > 0) & (units == 0)):
-        raise ValueError("positive constraint interpolation weight is too small for an exact partition of unity")
+    # A positive corner below half a lattice unit keeps one unit instead of vanishing: a point
+    # one ulp from a node plane (a physical boundary, a nextafter endpoint) stays on its side.
+    units[(weights > 0) & (units == 0)] = 1
     units[np.arange(len(units)), np.argmax(weights, axis=1)] += valid.astype(np.int64) * scale - units.sum(axis=1)
     normalized = units / scale
     # Bound the change even at the compensating corner. At a shared node the

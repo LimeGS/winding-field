@@ -1,5 +1,8 @@
 {
   "_comment": "Intended differences from the baseline. Each entry needs a reason; REVIEW.md R9 applies. Remove entries once the baseline includes the change.",
   "api": {},
-  "golden": {}
+  "golden": {
+    "block.case": "Core 2.0.1: chunks holding an exact anchor store float32 deltas about the anchor moved toward the chunk mean (checkpoint_codec_revision 2), so the decoded block field and its checkpoint bytes change; anchors stay exact and the quantization error drops to that of the mean offset.",
+    "block.case.perf": "Core 2.0.1: chunks holding an exact anchor store float32 deltas about the anchor moved toward the chunk mean (checkpoint_codec_revision 2), so the decoded block field and its checkpoint bytes change; anchors stay exact and the quantization error drops to that of the mean offset."
+  }
 }

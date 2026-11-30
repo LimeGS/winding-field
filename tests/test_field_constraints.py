@@ -589,9 +589,13 @@ def test_fractional_pairs_and_centered_samples_remain_exactly_relative_in_archiv
 
 
 def test_positive_physical_sample_corner_cannot_quietly_disappear():
+    # Below half a lattice unit, the corner keeps one unit (2**-53) instead of rounding to zero,
+    # so a point just off a node stays on its side and the partition of unity stays exact.
     m = impl()
-    with pytest.raises(ValueError, match="positive constraint interpolation weight"):
-        m.pair_constraints([[1e-20, 0, 0]], [[1, 0, 0]], [0] * 3, [1] * 3, [2] * 3)
+    rows = m.pair_constraints([[1e-20, 0, 0]], [[1, 0, 0]], [0] * 3, [1] * 3, [2] * 3)
+    coefficients = rows.matrix.toarray()[0]
+    assert coefficients[0] == 1 - 2**-53 and coefficients[1] == 2**-53 - 1
+    assert coefficients.sum() == 0
 
 
 def test_declared_integer_offset_must_survive_coefficient_conversion():

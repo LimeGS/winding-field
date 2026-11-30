@@ -5,6 +5,26 @@ versions follow the GitHub releases.
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-11-30
+
+Fixes found by running winding-field-cli's suite against 2.0.0.
+
+### Fixed
+- A constraint endpoint one ulp from a node plane (a physical boundary, a nextafter
+  endpoint, a coordinate converted with roundoff) was refused with "positive constraint
+  interpolation weight is too small for an exact partition of unity". The positive corner
+  now keeps one 2**-53 lattice unit, taken from the largest corner, so it stays on its side
+  and the partition of unity stays exact.
+- A chunk holding an exact anchor was encoded about the anchor itself, which raised its
+  float32 quantization and could fail a global residual check at the solver's `rtol`
+  (1.4e-6 against 1e-6 in a CLI pipeline). The offset now starts at the anchor and moves
+  toward the chunk mean by a float32 step; anchors stay exact. Block identities record
+  `checkpoint_codec_revision: 2`, so 2.0.0 checkpoints start a fresh run instead of mixing
+  encodings.
+- The two-level Schwarz divergence stop no longer fires on the roundoff floor. Local solves
+  stop at `rtol`, so the relative residual levels off a few times above it and can rise
+  slightly there; only rises to above 100 x `rtol` count as divergence.
+
 ## [2.0.0] - 2026-11-30
 
 First stable 2.0 release: everything in 2.0.0b1 plus the changes below.
@@ -156,7 +176,8 @@ removed helpers, see [migration](docs/MIGRATION.md).
 ## [1.5.1] - 2026-11-09
 - Solver performance and CLI-ready numerical core.
 
-[Unreleased]: https://github.com/LimeGS/winding-field/compare/v2.0.0...main
+[Unreleased]: https://github.com/LimeGS/winding-field/compare/v2.0.1...main
+[2.0.1]: https://github.com/LimeGS/winding-field/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/LimeGS/winding-field/compare/v2.0.0b1...v2.0.0
 [2.0.0b1]: https://github.com/LimeGS/winding-field/releases/tag/v2.0.0b1
 [1.7.0]: https://github.com/LimeGS/winding-field/compare/v1.6.0...v1.7.0

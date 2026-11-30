@@ -217,6 +217,12 @@ def _block_order(order, shape, chunk, partial=False):
     return ordered
 
 
+# Local solves stop at ``rtol``, so the relative residual of a sweep levels off a few times above
+# it (6-9x on the test problems) and wobbles there by roundoff. Rises at or below this multiple
+# of ``rtol`` are that floor, not divergence.
+_DIVERGENCE_RTOL_FACTOR = 100.0
+
+
 def solve_blocks(
     root: str | Path,
     shape: Sequence[int],
@@ -352,7 +358,8 @@ def solve_blocks(
     with the assembled operator ``M``; with an exact Galerkin operator and solve it is 1, so it
     only acts when the coarse system is inconsistent with the block solves. Both are part of
     the identity. ``coarse_divergence_sweeps`` (an execution choice; 0 disables it) stops with an
-    error when the relative residual has risen that many sweeps in a row. Exterior constraint
+    error when the relative residual has risen that many sweeps in a row to above 100 x ``rtol``;
+    rises closer to ``rtol`` are the roundoff floor of the local solves. Exterior constraint
     terms of fixed nodes leave the coarse operator, so it is the Galerkin product of the free
     problem with a ``fixed`` provider too.
 
@@ -1312,6 +1319,7 @@ def solve_blocks(
                         len(tail) == coarse_divergence_sweeps + 1
                         and None not in tail
                         and all(b > a for a, b in zip(tail, tail[1:]))
+                        and tail[-1] > _DIVERGENCE_RTOL_FACTOR * rtol
                     ):
                         raise RuntimeError(
                             f"coarse Schwarz diverging: relative residual rose {coarse_divergence_sweeps} sweeps "

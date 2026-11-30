@@ -368,6 +368,18 @@ def test_divergence_guard_stops_a_rising_residual(tmp_path, monkeypatch):
     assert len(meta["progress"]["completed_sweeps"]) == 3  # sweeps 3 and 4 rose above sweep 2; sweep 4 stops
 
 
+def test_divergence_guard_ignores_the_roundoff_floor_near_rtol(tmp_path):
+    # Local solves stop at rtol, so the relative residual levels off a few times above it and
+    # wobbles there; before the fix, three such wobbles in a row stopped the run as diverging.
+    base = dict(problem(tmp_path), rtol=1e-10)
+    result = run(tmp_path / "two", base, 8, halo=2, sweeps=28, coarse_factor=4, coarse_workers=1)
+    assert result["status"] == "SWEEP_BUDGET_REACHED"
+    residuals = [s["relative_residual"] for s in field(tmp_path / "two")[1]["progress"]["completed_sweeps"]]
+    floor = residuals[-4:]
+    assert any(b > a for a, b in zip(floor, floor[1:])), residuals  # the floor did rise
+    assert max(floor) < 100 * base["rtol"], residuals
+
+
 def test_divergence_guard_can_be_disabled(tmp_path, monkeypatch):
     import block_solver
 

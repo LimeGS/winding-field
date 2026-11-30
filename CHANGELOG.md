@@ -5,6 +5,11 @@ versions follow the GitHub releases.
 
 ## [Unreleased]
 
+### Fixed
+- The two-level Schwarz divergence stop no longer fires on the roundoff floor. Local solves
+  stop at `rtol`, so the relative residual levels off a few times above it and can rise
+  slightly there; only rises to above 100 x `rtol` count as divergence.
+
 ## [2.0.0] - 2026-11-30
 
 First stable 2.0 release: everything in 2.0.0b1 plus the changes below.

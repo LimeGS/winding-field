@@ -5,6 +5,10 @@ versions follow the GitHub releases.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-11-30
+
+First stable 2.0 release: everything in 2.0.0b1 plus the changes below.
+
 ### Fixed
 - Continuous and standalone tile pilots require every comparison and the assembled
   field's global convergence criteria to pass before returning success.
@@ -152,7 +156,8 @@ removed helpers, see [migration](docs/MIGRATION.md).
 ## [1.5.1] - 2026-11-09
 - Solver performance and CLI-ready numerical core.
 
-[Unreleased]: https://github.com/LimeGS/winding-field/compare/v2.0.0b1...main
+[Unreleased]: https://github.com/LimeGS/winding-field/compare/v2.0.0...main
+[2.0.0]: https://github.com/LimeGS/winding-field/compare/v2.0.0b1...v2.0.0
 [2.0.0b1]: https://github.com/LimeGS/winding-field/releases/tag/v2.0.0b1
 [1.7.0]: https://github.com/LimeGS/winding-field/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/LimeGS/winding-field/compare/v1.5.3...v1.6.0

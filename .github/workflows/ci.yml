@@ -62,7 +62,7 @@ jobs:
           fi
           python "$RUNNER_TEMP/verify.py" --repo . --baseline "$BASE_SHA" --receipt "$RUNNER_TEMP/VERIFY.json"
       - if: always() && matrix.python-version == '3.12'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verify-receipt
           path: ${{ runner.temp }}/VERIFY.json

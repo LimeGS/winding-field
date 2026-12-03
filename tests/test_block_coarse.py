@@ -3,6 +3,7 @@
 import hashlib
 import itertools
 import json
+import threading
 
 import numpy as np
 import pytest
@@ -496,6 +497,42 @@ def test_legacy_correction_checkpoint_resumes_and_migrates(tmp_path):
     np.testing.assert_array_equal(field(root)[0], field(tmp_path / "straight")[0])
     assert not (root / "COARSE_CORRECTION.npy").exists()
     assert len(list(root.glob("COARSE_CORRECTION.*.npy"))) == 1
+
+
+@pytest.mark.parametrize(("provider", "reach"), [("callable", 1), ("callable", 12), ("stencil", 12)])
+def test_guarded_coupled_colours_do_not_depend_on_the_worker_count(tmp_path, monkeypatch, provider, reach):
+    # Short pairs never leave the neighbouring cores, so a whole colour is solved at once.
+    # Long pairs read cores of the same colour: those blocks wait for the commits before them.
+    import block_solver
+
+    base = problem(tmp_path, shape=(24, 32, 32), reach=reach)
+    compiled = base["constraints"]
+    if provider == "callable":
+        base["constraints"] = lambda lo, hi, read_nodes: compiled.restrict(lo, hi, read_nodes)
+        base["identity"]["constraint_provider"] = {"geometry": compiled.digest}
+    threads, guards = set(), {}
+    bound, commit = block_solver.decoded_energy_change_upper, BlockStore.commit
+
+    def upper(*args, **kwargs):
+        threads.add(threading.current_thread().name.split("_")[0])
+        return bound(*args, **kwargs)
+
+    def record(store, key, core, progress, *args, **kwargs):
+        guards[name].append((tuple(key), progress["local_energy_guard"], progress["core_max_update"]))
+        return commit(store, key, core, progress, *args, **kwargs)
+
+    monkeypatch.setattr(block_solver, "decoded_energy_change_upper", upper)
+    monkeypatch.setattr(BlockStore, "commit", record)
+    for name, workers in (("one", 1), ("four", 4)):
+        guards[name] = []
+        threads.clear()
+        result = run(tmp_path / name, base, 8, sweeps=2, local_workers=workers, local_step=True, **COLOURED)
+        assert result["status"] == "SWEEP_BUDGET_REACHED"
+        assert ("block-solve" in threads) == (workers > 1)
+    assert guards["one"] == guards["four"] and len(guards["one"]) == 2 * 48
+    assert chunks(tmp_path / "one") == chunks(tmp_path / "four")
+    np.testing.assert_array_equal(field(tmp_path / "one")[0], field(tmp_path / "four")[0])
+    assert "coupled_colour_guard_revision" in field(tmp_path / "one")[1]["identity"]
 
 
 @pytest.mark.parametrize("halo", [1, 2])

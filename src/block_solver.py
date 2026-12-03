@@ -416,6 +416,9 @@ def solve_blocks(
     own CUDA stream, while the main thread prepares the next blocks; ``local_devices`` (for
     example ``["cuda:0", "cuda:1"]``) assigns workers to devices round robin. Neither is part
     of the run identity: the field does not depend on them beyond the device's own rounding.
+    Under the energy guard a colour whose cores can share a constraint row is solved in block
+    order, every block reading the commits of the ones before it. Blocks that read nothing
+    from the cores still being solved run on the workers at once; the field is unchanged.
     """
     if observer is not None and not all(
         callable(getattr(observer, name, None)) for name in ("restore", "prepare", "complete")
@@ -1016,10 +1019,15 @@ def solve_blocks(
                         out *= space.prolong_box(lo, hi, correction)
                 return out
 
-            def exterior_reader(stamp=None, *, locked=False):
-                """Read the physical field, applying the pending correction only to free nodes."""
+            def exterior_reader(stamp=None, *, locked=False, reads=None):
+                """Read the physical field, applying the pending correction only to free nodes.
+
+                ``reads``, when given, collects the flat nodes of every call.
+                """
 
                 def read(flat, *, plan=None):
+                    if reads is not None:
+                        reads.append(np.asarray(flat, np.intp).ravel())
                     with store_lock if locked else contextlib.nullcontext():
                         if plan is None:
                             plan = store.prepare_nodes(flat)
@@ -1424,12 +1432,23 @@ def solve_blocks(
                 """The device of local solve worker ``slot`` (round robin over ``local_devices``)."""
                 return device if not local_devices else local_devices[slot % len(local_devices)]
 
-            def prepare_block(sweep, block, stamp, gate):
+            def block_rows(lo, hi, reader):
+                """The conditional rows of a crop and, for stencils under the guard, its energy rows."""
+                rows = local_rows(lo, hi, reader)
+                guard_rows = None
+                if local_steps["active"] and rows is not None and type(constraints) is StencilConstraints:
+                    guard_rows = local_stencil_energy_rows(constraints, rows._source_rows, lo, hi, reader)
+                if pool is not None and rows is not None and type(constraints) is not StencilConstraints:
+                    rows = rows.with_targets(rows.targets)  # A callback may reuse its targets on the next block.
+                return rows, guard_rows
+
+            def prepare_block(sweep, block, stamp, gate, reads=None):
                 """Read everything one local solve needs (main thread); a returned str is a stop.
 
                 ``stamp`` is the visit index the coarse correction compares against: the block itself,
                 or its colour batch, whose blocks all read the field as it was before the batch.
                 ``gate`` checks stop requests here; colour batches check them between batches only.
+                ``reads`` collects the flat nodes the constraint rows read outside the crop.
                 """
                 nonlocal prefetched, parity, prepared
                 if gate and stopped():
@@ -1470,17 +1489,12 @@ def solve_blocks(
                 )
                 with store_lock:
                     current = store.read(lo, hi)
-                reader = exterior_reader(stamp if correction is not None else None, locked=deferred)
+                reader = exterior_reader(stamp if correction is not None else None, locked=deferred, reads=reads)
                 declared = None if fixed is None else global_fixed(lo, hi, crop_shape)
                 if correction is not None:
                     current += pending_correction(lo, hi, stamp, declared)
                     coarse_status.update(stage="apply", next_block=block)
-                rows = None if deferred else local_rows(lo, hi, reader)
-                guard_rows = None
-                if guarded and rows is not None and type(constraints) is StencilConstraints:
-                    guard_rows = local_stencil_energy_rows(constraints, rows._source_rows, lo, hi, reader)
-                if pool is not None and rows is not None and type(constraints) is not StencilConstraints:
-                    rows = rows.with_targets(rows.targets)  # A callback may reuse its targets on the next block.
+                rows, guard_rows = (None, None) if deferred else block_rows(lo, hi, reader)
                 fixed_values = np.full(crop_shape, np.nan)
                 for axis in range(3):
                     for side, internal in ((0, lo[axis] > 0), (-1, hi[axis] < shape[axis])):
@@ -1877,6 +1891,57 @@ def solve_blocks(
                     commit_block(sweep, jobs.pop(block), solved.pop(block), None, boundary_s)
                 return None
 
+            def guarded_batch(sweep, start, end):
+                """Solve the coupled colour ``start:end`` under the energy guard, one stamp per block.
+
+                The field is the one obtained by solving and committing the blocks one after
+                another. A block whose crop and exterior reads stay clear of the cores still
+                being solved sees the same values either way, so its solve (iteration, energy
+                step and decoded-energy bound) runs on a worker while the next blocks are
+                prepared. A block that does read such a core waits for those commits and reads
+                its rows again. Commits follow block order.
+                """
+                nonlocal warm
+                visit[tuple(ordered[start:end].T)] = np.arange(start, end)
+                if pool is None:
+                    for block in range(start, end):
+                        job = prepare_block(sweep, block, block, gate=False)
+                        commit_block(sweep, job, solve_block(job), None, boundary_s)
+                    return
+                waiting: deque = deque()
+
+                def collect():
+                    _, job, future = waiting.popleft()
+                    commit_block(sweep, job, future.result(), None, boundary_s)
+
+                def unsettled(stamps, block):
+                    """Whether any of these chunks is a core of this batch still being solved."""
+                    return bool(waiting) and bool(((stamps >= waiting[0][0]) & (stamps < block)).any())
+
+                for block in range(start, end):
+                    _, _, lo, hi = bounds(ordered[block])
+                    crop = tuple(slice(int(a), int(b) + 1) for a, b in zip(lo // chunk, (hi - 1) // chunk))
+                    if unsettled(visit[crop], block):
+                        while waiting:
+                            collect()
+                    reads: list[np.ndarray] = []
+                    job = prepare_block(sweep, block, block, gate=False, reads=reads)
+                    if waiting and reads:
+                        zyx = np.column_stack(np.unravel_index(np.concatenate(reads), shape))
+                        if unsettled(visit[tuple((zyx // chunk).T)], block):
+                            while waiting:
+                                collect()
+                            reader = exterior_reader(block if correction is not None else None)
+                            job["rows"], job["guard_rows"] = block_rows(job["lo"], job["hi"], reader)
+                    waiting.append((block, job, pool.submit(worker, job)))
+                    del job
+                    # The first solve of a process runs alone: kernels and probes initialise once.
+                    while waiting and (not warm or len(waiting) >= 2 * local_workers):
+                        collect()
+                        warm = True
+                while waiting:
+                    collect()
+
             store_lock = threading.Lock()
 
             worker_state = threading.local()
@@ -1920,12 +1985,9 @@ def solve_blocks(
                             if local_steps["active"] and index in coupled_batches:
                                 # Different cores of the same colour can share a fibre row or
                                 # eliminated group centre. Their individual step estimates at
-                                # a frozen field omit the cross term. Refresh before each solve.
-                                visit[tuple(ordered[start:end].T)] = np.arange(start, end)
-                                for block in range(start, end):
-                                    job = prepare_block(sweep, block, block, gate=False)
-                                    solved = solve_block(job)
-                                    commit_block(sweep, job, solved, None, boundary_s)
+                                # a frozen field omit the cross term. Each solve reads the
+                                # commits of the blocks before it.
+                                guarded_batch(sweep, start, end)
                                 continue
                             if colour_batch(sweep, start, end) == "stop":
                                 return emit("CHECKPOINTED_STOP")

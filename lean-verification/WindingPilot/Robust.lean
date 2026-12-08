@@ -4,7 +4,6 @@ namespace WindingPilot.Robust
 
 open WindingPilot.Optimality
 open WindingPilot.Galerkin (total total_scale)
-open WindingPilot.Consensus (total_sub)
 open WindingPilot.Energy (Row)
 open WindingPilot.DualBound (Budget checkFeasible checkFeasible_iff)
 
@@ -169,7 +168,7 @@ theorem stationary_minimum (p : Problem) (model : Row → Loss) (x y : QField)
   have zero : total p.rows (fun r => (r.weight : Int) *
       (scoreAt p model x r * Energy.response p.nodes r (displacement x y))) = 0 := by
     rw [← Energy.dot_transposeRows]
-    apply Consensus.total_zero_on
+    apply Galerkin.total_zero_on
     intro i hi
     cases hf : p.free i
     · simp [fixed_displacement_zero p x y hxf hy i hi hf]

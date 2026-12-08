@@ -62,7 +62,7 @@ theorem pairing_invariant (p : Problem) (x y : QField) (z : Witness)
   have zero : total p.rows (fun s => (s.weight : Int) *
       (z.num s * Energy.response p.nodes s (displacement x y))) = 0 := by
     rw [← Energy.dot_transposeRows]
-    apply Consensus.total_zero_on
+    apply Galerkin.total_zero_on
     intro i hi
     cases hf : p.free i with
     | false => simp [fixed_displacement_zero p x y hx hy i hi hf]
@@ -71,7 +71,7 @@ theorem pairing_invariant (p : Problem) (x y : QField) (z : Witness)
       (z.num s * Energy.response p.nodes s (displacement x y))) =
       (x.den : Int) * pairing p y z - (y.den : Int) * pairing p x z := by
     unfold pairing
-    rw [← total_scale, ← total_scale, ← Consensus.total_sub]
+    rw [← total_scale, ← total_scale, ← Galerkin.total_sub]
     apply congrArg (total p.rows)
     funext s
     rw [response_displacement]
@@ -102,7 +102,7 @@ theorem exact_gap (p : Problem) (x : QField) (z : Witness) :
   unfold objectiveNumerator errorNumerator dualNumerator pairing weightedSquare
   rw [Int.mul_sub, ← Int.mul_assoc (x.den : Int) (2 * (z.den : Int)),
     ← Int.mul_assoc (x.den : Int) (x.den : Int), ← Int.add_sub_assoc]
-  rw [← total_scale, ← total_scale, ← total_scale, ← total_add, ← Consensus.total_sub]
+  rw [← total_scale, ← total_scale, ← total_scale, ← total_add, ← Galerkin.total_sub]
   apply congrArg (total p.rows)
   funext s
   exact square_row s.weight (deviation p x s) (z.num s) z.den x.den
@@ -257,10 +257,3 @@ theorem checkLegacy_sound (nz ny nx : Nat) (p : Problem) (x y : QField) (limit :
   exact ⟨ok.1.2, ok.2, cert.2.2.1, cert.2.2.2.2⟩
 
 end WindingPilot.DualBound
-
-#print axioms WindingPilot.DualBound.checkEquilibrium_iff
-#print axioms WindingPilot.DualBound.exact_gap
-#print axioms WindingPilot.DualBound.dual_lower_bound
-#print axioms WindingPilot.DualBound.upper_bound
-
-#print axioms WindingPilot.DualBound.accepts_sound

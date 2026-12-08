@@ -5,6 +5,11 @@ versions follow the GitHub releases.
 
 ## [Unreleased]
 
+### Changed
+- Converted the 13 concrete test vectors in `lean-verification/WindingPilot/Examples.lean` from `theorem` to `example` and deduplicated shared `total_*` summation helpers into `WindingPilot.Galerkin`.
+- Tightened `lean-verification/WindingPilot/Galerkin.lean` and `galerkin_bridge` so nearest-neighbour `gridStencils` use `cropAssembledEntry` without exterior reads under the `halo ≥ 1` invariant (`CropCoversOwnedStencils`), with an explicit `halo_zero_drops_coupling` counterexample, while arbitrary-range pair rows use explicit exterior free/fixed reads.
+- Documented the declaration breakdown (`250` audited theorems/lemmas vs. `13` `example` vectors) and the runtime `src/field_accuracy.py` vs. offline `certify_field.py` trust boundary in `lean-verification/README.md`.
+
 ## [2.0.1] - 2026-11-30
 
 Fixes found by running winding-field-cli's suite against 2.0.0.

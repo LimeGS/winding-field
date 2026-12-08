@@ -29,8 +29,38 @@ theorem total_add (xs : List α) (f g : α → Int) :
   | nil => simp
   | cons x xs ih => simp only [total_cons, ih]; omega
 
+theorem total_sub (xs : List α) (f g : α → Int) :
+    total xs (fun x => f x - g x) = total xs f - total xs g := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih => simp only [total_cons, ih]; omega
+
 theorem total_zero (xs : List α) : total xs (fun _ => 0) = 0 := by
   induction xs <;> simp_all
+
+theorem total_zero_on (xs : List α) (f : α → Int) (hz : ∀ s ∈ xs, f s = 0) :
+    total xs f = 0 := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [total_cons]
+    rw [hz x (by simp), ih (by intro s h; exact hz s (by simp [h]))]
+    rfl
+
+theorem total_filter_zero (xs : List α) (keep : α → Bool) (f : α → Int)
+    (omitted : ∀ a ∈ xs, keep a = false → f a = 0) : total (xs.filter keep) f = total xs f := by
+  induction xs with
+  | nil => rfl
+  | cons a xs ih =>
+    have tail := ih (fun b hb => omitted b (List.mem_cons_of_mem a hb))
+    cases h : keep a with
+    | false => simp [List.filter_cons, h, tail, omitted a (by simp) h]
+    | true => simp [List.filter_cons, h, tail]
+
+theorem total_congr_on (xs : List α) (f g : α → Int) (equal : ∀ x ∈ xs, f x = g x) :
+    total xs f = total xs g := by
+  apply congrArg List.sum
+  exact List.map_congr_left equal
 
 theorem total_scale (xs : List α) (c : Int) (f : α → Int) :
     total xs (fun x => c * f x) = c * total xs f := by
@@ -83,14 +113,43 @@ def fineEntry (rows : List Stencil) (i j : Nat) : Int :=
 def globalEntry (nodes : List Nat) (rows : List Stencil) (free : Nat → Bool) (p : Transfer) (a b : Nat) : Int :=
   total nodes fun i => total nodes fun j => q free p i a * fineEntry rows i j * q free p j b
 
-/-- A local contribution visits only owned rows on the left and reconstructs the right
-column through interior and exterior reads of the masked prolongator. -/
-def assembledEntry (nodes : List Nat) (blocks : List Block) (rows : List Stencil)
+def touchesOwned (block : Block) (r : Stencil) : Bool :=
+  block.owned.any fun i => r.coeff i != 0
+
+/-- Every stencil touching a block's owned core has its entire fine-grid support
+inside that block's crop (`halo ≥ 1` for nearest-neighbour grid edges). -/
+def CropCoversOwnedStencils (nodes : List Nat) (blocks : List Block) (rows : List Stencil) : Prop :=
+  ∀ block ∈ blocks, ∀ r ∈ rows,
+    (∃ i ∈ block.owned, r.coeff i ≠ 0) →
+    ∀ j ∈ nodes, r.coeff j ≠ 0 → block.inCrop j = true
+
+/-- Crop-local assembly for grid stencils: the left factor uses only owned nodes, the right
+factor reads only the block's crop (no `!inCrop` reads), and only rows touching the owned core
+contribute. -/
+def cropAssembledEntry (nodes : List Nat) (blocks : List Block) (rows : List Stencil)
     (free : Nat → Bool) (p : Transfer) (a b : Nat) : Int :=
-  total blocks fun block => total rows fun r =>
-    r.weight * rowColumn block.owned r free p a *
-      (rowColumn (nodes.filter block.inCrop) r free p b +
-       rowColumn (nodes.filter (fun i => !block.inCrop i)) r free p b)
+  total blocks fun block =>
+    total (rows.filter (touchesOwned block)) fun r =>
+      r.weight * rowColumn block.owned r free p a *
+        rowColumn (nodes.filter block.inCrop) r free p b
+
+/-- Explicit-exterior assembly for long-range crossing stencils: only rows touching the owned
+core contribute, and exterior free endpoints are read explicitly alongside the crop. -/
+def exteriorAssembledEntry (nodes : List Nat) (blocks : List Block) (rows : List Stencil)
+    (free : Nat → Bool) (p : Transfer) (a b : Nat) : Int :=
+  total blocks fun block =>
+    total (rows.filter (touchesOwned block)) fun r =>
+      r.weight * rowColumn block.owned r free p a *
+        (rowColumn (nodes.filter block.inCrop) r free p b +
+         rowColumn (nodes.filter (fun i => !block.inCrop i)) r free p b)
+
+/-- Combined two-level Schwarz assembly: crop-local grid stencils plus explicit-exterior
+crossing stencils. -/
+def assembledEntry (nodes : List Nat) (blocks : List Block)
+    (gridRows crossingRows : List Stencil)
+    (free : Nat → Bool) (p : Transfer) (a b : Nat) : Int :=
+  cropAssembledEntry nodes blocks gridRows free p a b +
+    exteriorAssembledEntry nodes blocks crossingRows free p a b
 
 theorem split_column (nodes : List Nat) (block : Block) (r : Stencil) (free : Nat → Bool)
     (p : Transfer) (b : Nat) :
@@ -132,28 +191,161 @@ theorem global_factored (nodes : List Nat) (rows : List Stencil) (free : Nat →
   funext j
   ac_rfl
 
-/-- If the owned lists permute the fine list, the raw block matrix equals
-the dense triple product entrywise, for every mask, crop and pair of coarse columns. -/
-theorem assembled_eq_global (nodes : List Nat) (blocks : List Block) (rows : List Stencil)
-    (free : Nat → Bool) (p : Transfer) (a b : Nat) (partition : (blocks.flatMap Block.owned).Perm nodes) :
-    assembledEntry nodes blocks rows free p a b = globalEntry nodes rows free p a b := by
+theorem globalEntry_append (nodes : List Nat) (rows₁ rows₂ : List Stencil)
+    (free : Nat → Bool) (p : Transfer) (a b : Nat) :
+    globalEntry nodes (rows₁ ++ rows₂) free p a b =
+      globalEntry nodes rows₁ free p a b + globalEntry nodes rows₂ free p a b := by
+  simp only [global_factored, total_append]
+
+theorem rowColumn_zero_of_not_touchesOwned (block : Block) (r : Stencil) (free : Nat → Bool)
+    (p : Transfer) (a : Nat) (h : touchesOwned block r = false) :
+    rowColumn block.owned r free p a = 0 := by
+  unfold rowColumn
+  apply total_zero_on
+  intro i hi
+  have hc : r.coeff i = 0 := by
+    by_cases hz : r.coeff i = 0
+    · exact hz
+    · have seen : touchesOwned block r = true :=
+        List.any_eq_true.mpr ⟨i, hi, by simp [hz]⟩
+      simp [seen] at h
+  simp [hc]
+
+theorem crop_rowColumn_eq_global (nodes : List Nat) (block : Block) (r : Stencil)
+    (free : Nat → Bool) (p : Transfer) (b : Nat)
+    (covered : ∀ j ∈ nodes, r.coeff j ≠ 0 → block.inCrop j = true) :
+    rowColumn (nodes.filter block.inCrop) r free p b = rowColumn nodes r free p b := by
+  unfold rowColumn
+  apply total_filter_zero
+  intro j hj out
+  have hc : r.coeff j = 0 := by
+    by_cases hz : r.coeff j = 0
+    · exact hz
+    · have := covered j hj hz
+      simp [this] at out
+  simp [hc]
+
+/-- When every grid stencil touching a block's owned core lies inside its crop (`halo ≥ 1`),
+purely crop-local assembly reproduces the dense Galerkin product without any exterior reads. -/
+theorem cropAssembled_eq_global (nodes : List Nat) (blocks : List Block) (rows : List Stencil)
+    (free : Nat → Bool) (p : Transfer) (a b : Nat)
+    (partition : (blocks.flatMap Block.owned).Perm nodes)
+    (halo : CropCoversOwnedStencils nodes blocks rows) :
+    cropAssembledEntry nodes blocks rows free p a b = globalEntry nodes rows free p a b := by
   rw [global_factored]
-  unfold assembledEntry
-  simp only [split_column]
-  rw [total_swap]
+  have perBlock :
+      cropAssembledEntry nodes blocks rows free p a b =
+        total blocks fun block =>
+          total rows fun r =>
+            r.weight * rowColumn block.owned r free p a * rowColumn nodes r free p b := by
+    unfold cropAssembledEntry
+    apply total_congr_on
+    intro block hb
+    have step1 :
+        total (rows.filter (touchesOwned block)) (fun r =>
+          r.weight * rowColumn block.owned r free p a *
+            rowColumn (nodes.filter block.inCrop) r free p b) =
+        total (rows.filter (touchesOwned block)) (fun r =>
+          r.weight * rowColumn block.owned r free p a * rowColumn nodes r free p b) := by
+      apply total_congr_on
+      intro r hr
+      have hmem := List.mem_filter.mp hr
+      obtain ⟨i, hi, nz⟩ := List.any_eq_true.mp hmem.2
+      rw [crop_rowColumn_eq_global nodes block r free p b (halo block hb r hmem.1 ⟨i, hi, by simpa using nz⟩)]
+    rw [step1]
+    apply total_filter_zero
+    intro r _ omitted
+    rw [rowColumn_zero_of_not_touchesOwned block r free p a omitted]
+    simp
+  rw [perBlock, total_swap]
   apply congrArg (total rows)
   funext r
   rw [total_scale_right, total_scale]
   unfold rowColumn
   rw [total_owned, total_perm partition]
 
-/-- Symmetry holds for the raw assembly, before any numerical symmetrization. -/
-theorem assembled_symmetric (nodes : List Nat) (blocks : List Block) (rows : List Stencil)
-    (free : Nat → Bool) (p : Transfer) (a b : Nat) (partition : (blocks.flatMap Block.owned).Perm nodes) :
-    assembledEntry nodes blocks rows free p a b = assembledEntry nodes blocks rows free p b a := by
-  rw [assembled_eq_global _ _ _ _ _ _ _ partition, assembled_eq_global _ _ _ _ _ _ _ partition,
+theorem cropAssembled_symmetric (nodes : List Nat) (blocks : List Block) (rows : List Stencil)
+    (free : Nat → Bool) (p : Transfer) (a b : Nat)
+    (partition : (blocks.flatMap Block.owned).Perm nodes)
+    (halo : CropCoversOwnedStencils nodes blocks rows) :
+    cropAssembledEntry nodes blocks rows free p a b =
+      cropAssembledEntry nodes blocks rows free p b a := by
+  rw [cropAssembled_eq_global _ _ _ _ _ _ _ partition halo,
+      cropAssembled_eq_global _ _ _ _ _ _ _ partition halo,
       global_factored, global_factored]
   apply congrArg (total rows)
+  funext row
+  ac_rfl
+
+/-- Without `halo ≥ 1` (`inCrop = owned`), a cross-face edge drops its off-diagonal entry in
+crop-only assembly even though every owned node lies inside its crop. -/
+theorem halo_zero_drops_coupling :
+    let nodes := [0, 1]
+    let blocks : List Block := [⟨[0], fun i => i == 0⟩, ⟨[1], fun i => i == 1⟩]
+    let rows : List Stencil := [⟨1, fun i => if i = 0 then -1 else if i = 1 then 1 else 0⟩]
+    let free := fun _ : Nat => true
+    let p : Transfer := fun i a => if i = a then 1 else 0
+    (blocks.flatMap Block.owned).Perm nodes ∧
+    (∀ blk ∈ blocks, ∀ i ∈ blk.owned, blk.inCrop i = true) ∧
+    globalEntry nodes rows free p 0 1 = -1 ∧
+    cropAssembledEntry nodes blocks rows free p 0 1 = 0 := by
+  refine ⟨?_, by decide, by decide, by decide⟩
+  change ([0, 1] : List Nat).Perm [0, 1]
+  exact List.Perm.refl _
+
+theorem exteriorAssembled_eq_global (nodes : List Nat) (blocks : List Block) (rows : List Stencil)
+    (free : Nat → Bool) (p : Transfer) (a b : Nat)
+    (partition : (blocks.flatMap Block.owned).Perm nodes) :
+    exteriorAssembledEntry nodes blocks rows free p a b = globalEntry nodes rows free p a b := by
+  rw [global_factored]
+  unfold exteriorAssembledEntry
+  simp only [split_column]
+  have perBlock :
+      (total blocks fun block =>
+        total (rows.filter (touchesOwned block)) fun r =>
+          r.weight * rowColumn block.owned r free p a * rowColumn nodes r free p b) =
+      (total blocks fun block =>
+        total rows fun r =>
+          r.weight * rowColumn block.owned r free p a * rowColumn nodes r free p b) := by
+    apply total_congr_on
+    intro block _
+    apply total_filter_zero
+    intro r _ omitted
+    rw [rowColumn_zero_of_not_touchesOwned block r free p a omitted]
+    simp
+  rw [perBlock, total_swap]
+  apply congrArg (total rows)
+  funext r
+  rw [total_scale_right, total_scale]
+  unfold rowColumn
+  rw [total_owned, total_perm partition]
+
+/-- Under an ownership partition and `CropCoversOwnedStencils` on the grid rows, the two-part
+assembly (crop-local grid rows + explicit-exterior crossing rows) equals the dense triple product. -/
+theorem assembled_eq_global (nodes : List Nat) (blocks : List Block)
+    (gridRows crossingRows : List Stencil)
+    (free : Nat → Bool) (p : Transfer) (a b : Nat)
+    (partition : (blocks.flatMap Block.owned).Perm nodes)
+    (halo : CropCoversOwnedStencils nodes blocks gridRows) :
+    assembledEntry nodes blocks gridRows crossingRows free p a b =
+      globalEntry nodes (gridRows ++ crossingRows) free p a b := by
+  unfold assembledEntry
+  rw [cropAssembled_eq_global nodes blocks gridRows free p a b partition halo,
+      exteriorAssembled_eq_global nodes blocks crossingRows free p a b partition,
+      globalEntry_append]
+
+/-- Symmetry holds for the raw assembly, before any numerical symmetrization. -/
+theorem assembled_symmetric (nodes : List Nat) (blocks : List Block)
+    (gridRows crossingRows : List Stencil)
+    (free : Nat → Bool) (p : Transfer) (a b : Nat)
+    (partition : (blocks.flatMap Block.owned).Perm nodes)
+    (halo : CropCoversOwnedStencils nodes blocks gridRows) :
+    assembledEntry nodes blocks gridRows crossingRows free p a b =
+      assembledEntry nodes blocks gridRows crossingRows free p b a := by
+  rw [assembled_eq_global _ _ _ _ _ _ _ _ partition halo,
+      assembled_eq_global _ _ _ _ _ _ _ _ partition halo,
+      global_factored, global_factored]
+  apply congrArg (total (gridRows ++ crossingRows))
   funext row
   ac_rfl
 

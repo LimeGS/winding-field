@@ -77,22 +77,6 @@ theorem crop_row_defect (nodes : List Nat) (block : Block) (r : Row) (x : Field)
   unfold localTarget rowValue
   omega
 
-theorem total_filter_zero (xs : List α) (keep : α → Bool) (f : α → Int)
-    (omitted : ∀ a ∈ xs, keep a = false → f a = 0) : total (xs.filter keep) f = total xs f := by
-  induction xs with
-  | nil => rfl
-  | cons a xs ih =>
-    have tail := ih (fun b hb => omitted b (List.mem_cons_of_mem a hb))
-    cases h : keep a with
-    | false => simp [List.filter_cons, h, tail, omitted a (by simp) h]
-    | true => simp [List.filter_cons, h, tail]
-
-theorem total_sub (xs : List α) (f g : α → Int) :
-    total xs (fun a => f a - g a) = total xs f - total xs g := by
-  induction xs with
-  | nil => simp
-  | cons a xs ih => simp only [total_cons, ih]; omega
-
 /-- A retained row reconstructs the entire affine defect. Every omitted row has
 coefficient zero at this crop node, so omitting it also preserves the fine residual. -/
 theorem local_eq_global (nodes : List Nat) (rows : List Row) (block : Block)
@@ -130,11 +114,6 @@ def assembledNormSq (nodes : List Nat) (rows : List Row) (blocks : List Block)
 
 def OwnedInCrop (blocks : List Block) : Prop :=
   ∀ b ∈ blocks, ∀ i ∈ b.owned, b.inCrop i = true
-
-theorem total_congr_on (xs : List α) (f g : α → Int) (equal : ∀ x ∈ xs, f x = g x) :
-    total xs f = total xs g := by
-  apply congrArg List.sum
-  exact List.map_congr_left equal
 
 /-- Summing any per-node observable of these residuals over owned nodes is partition invariant. -/
 theorem owned_residual_sum (nodes : List Nat) (rows : List Row) (blocks : List Block)

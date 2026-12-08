@@ -2,7 +2,7 @@ import WindingPilot.Galerkin
 
 namespace WindingPilot.Consensus
 
-open WindingPilot.Galerkin (total total_cons total_nil)
+open WindingPilot.Galerkin (total total_cons total_nil total_sub total_zero_on)
 
 /-- One sample in one complete consensus group. Coefficients at repeated nodes
 are already coalesced, as in the CSR matrix used by QuadraticConstraints. -/
@@ -41,12 +41,6 @@ theorem commonDenominator_pos (groups : List (List Sample)) : 0 < commonDenomina
   induction groups with
   | nil => decide
   | cons g gs ih => exact Nat.mul_pos (denominator_pos g) ih
-
-theorem total_sub (rows : List α) (f g : α → Int) :
-    total rows (fun x => f x - g x) = total rows f - total rows g := by
-  induction rows with
-  | nil => simp
-  | cons x xs ih => simp only [total_cons, ih]; omega
 
 theorem weightedSum_sub (rows : List Sample) (v t : Sample → Int) :
     weightedSum rows (fun s => v s - t s) = weightedSum rows v - weightedSum rows t := by
@@ -134,15 +128,6 @@ theorem localEquation_eq_global (nodes : List Nat) (inside : Nat → Bool) (rows
   simp only [localEquation, hi, if_true]
   rw [← normalColumn_sub]
   simp only [normalColumn, globalEquation, localDeviation_eq_global, globalResidual]
-
-theorem total_zero_on (xs : List α) (f : α → Int) (hz : ∀ s ∈ xs, f s = 0) :
-    total xs f = 0 := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-    simp only [total_cons]
-    rw [hz x (by simp), ih (by intro s h; exact hz s (by simp [h]))]
-    rfl
 
 /-- A group wholly disjoint from the crop contributes zero at each of its
 columns and can be omitted. A merely exterior sample in a touched group does

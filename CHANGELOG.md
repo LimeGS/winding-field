@@ -3,12 +3,17 @@
 Notable changes to `winding-field`. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow the GitHub releases.
 
-## [Unreleased]
+## [2.1.0] - 2026-12-09
+
+### Added
+- Proved consensus-group rank-1 coarse Galerkin assembly, symmetry, and crop-versus-global equivalence in `lean-verification/WindingPilot/Consensus.lean`, exposed `"consensus-galerkin"` in `galerkin_bridge`, and verified numerical parity against `CoarseSpace.add_block` in `test_galerkin_bridge.py`.
+- Added per-owner partitioned squared free-residual proofs (`WindingPilot.Owned`) and the `sqrt`-free spanning-forest resistance `L∞` error-bound verifier (`WindingPilot.Resistance`, `resistance_max_error_turns` in `certificate_chunks.py` and `certify_field.py`), supporting large FP32/FP64 volumes, `BlockStore` checkpoints, and soft 1-node ground pins without an external exact minimizer witness (`280` audited declarations total).
 
 ### Changed
+- Parallelized guarded coupled-colour block solves across the local worker pool in `src/block_solver.py`: blocks whose crop or exterior reads do not touch an in-flight core of the same colour run concurrently while preserving identical commits, guard records, and checkpoints (#44).
 - Converted the 13 concrete test vectors in `lean-verification/WindingPilot/Examples.lean` from `theorem` to `example` and deduplicated shared `total_*` summation helpers into `WindingPilot.Galerkin`.
 - Tightened `lean-verification/WindingPilot/Galerkin.lean` and `galerkin_bridge` so nearest-neighbour `gridStencils` use `cropAssembledEntry` without exterior reads under the `halo ≥ 1` invariant (`CropCoversOwnedStencils`), with an explicit `halo_zero_drops_coupling` counterexample, while arbitrary-range pair rows use explicit exterior free/fixed reads.
-- Documented the declaration breakdown (`250` audited theorems/lemmas vs. `13` `example` vectors) and the runtime `src/field_accuracy.py` vs. offline `certify_field.py` trust boundary in `lean-verification/README.md`.
+- Documented the declaration breakdown (`280` audited theorems/lemmas vs. `13` `example` vectors) and the runtime `src/field_accuracy.py` vs. offline `certify_field.py` trust boundary in `lean-verification/README.md`.
 
 ## [2.0.1] - 2026-11-30
 

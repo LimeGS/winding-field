@@ -15,7 +15,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
-from certificate_chunks import certify_owners, frozen_rows
+from certificate_chunks import certify_owners, certify_resistance_owners, frozen_rows
 from certificate_inputs import grid_rows, ieee_rational, node, rational, require_ieee_arithmetic, sha256, unique_keys
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -484,11 +484,13 @@ def request_options(raw, spec_bytes, optimum):
             if tolerance < 0:
                 raise ValueError("invalid arrival tolerance")
             return tolerance
-        case "max_error_turns" | "legacy_max_error_turns" | "residual_max_error_turns":
+        case "max_error_turns" | "legacy_max_error_turns" | "residual_max_error_turns" | "resistance_max_error_turns":
             if request.keys() != keys | {"tolerance", "raw_units_per_turn"}:
                 raise ValueError("field accuracy requires tolerance and calibration")
             if request["property"] == "residual_max_error_turns" and optimum is None:
                 raise ValueError("residual accuracy requires a radius witness")
+            if request["property"] == "resistance_max_error_turns" and optimum is not None:
+                raise ValueError("resistance accuracy does not accept an external minimizer witness")
             tolerance, step = rational(request["tolerance"]), rational(request["raw_units_per_turn"])
             if tolerance < 0 or step <= 0:
                 raise ValueError("invalid tolerance or calibration")
@@ -622,17 +624,18 @@ def verify(args, work):
         receipt["witness_sha256"] = hashlib.sha256(w).hexdigest()
     attachments = []
     proof = None
+    is_resistance = receipt.get("property") == "resistance_max_error_turns"
     automatically_partition = (
         array.size > 64
         and receipt.get("property") == "exact_minimum"
         and not args.proof
         and not any("group" in row for row in spec.get("observations", ()))
     )
-    if args.block_nodes is not None or "rows_file" in spec or automatically_partition:
+    if is_resistance or args.block_nodes is not None or "rows_file" in spec or automatically_partition:
         if args.proof is not None:
             raise ValueError("row stream certificates produce an owner inventory instead of a single proof")
-        if receipt.get("property") != "exact_minimum":
-            raise ValueError("owner proofs currently require an exact-minimum request")
+        if receipt.get("property") not in ("exact_minimum", "resistance_max_error_turns"):
+            raise ValueError("owner proofs currently require an exact-minimum or resistance-bound request")
         if set(spec) - {"shape_zyx", "anchors", "observations", "rows_file", "sources"}:
             raise ValueError("unrecognized owner problem keys")
         dims = spec["shape_zyx"]
@@ -645,7 +648,12 @@ def verify(args, work):
             raise ValueError("owner proofs require the complete declared ZYX volume")
         block_nodes = args.block_nodes or 64
         row_file = frozen_rows(spec["rows_file"], args.spec.parent, work) if "rows_file" in spec else None
-        run, attachments = certify_owners(spec, array, work, block_nodes, row_file, PROJECT, receipt)
+        if is_resistance:
+            run, attachments = certify_resistance_owners(
+                spec, array, field_limit, work, block_nodes, row_file, PROJECT, receipt
+            )
+        else:
+            run, attachments = certify_owners(spec, array, work, block_nodes, row_file, PROJECT, receipt)
     else:
         script = work / "Field.lean"
         if receipt.get("property") == "arrival_max_error":

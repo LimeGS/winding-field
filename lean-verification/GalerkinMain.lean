@@ -195,6 +195,16 @@ def runInput (j : Json) : Except String Json := do
   if let .ok contract := j.getObjVal? "contract" then
     if input.hasGridRows then throw "grid_rows is only supported for Galerkin matrix mode"
     let kind : String ← fromJson? contract
+    if kind == "consensus-galerkin" then
+      if input.weights.any (· < 0) then throw "consensus-galerkin needs nonnegative weights"
+      let rows : List WindingPilot.Consensus.Sample :=
+        (input.weights.zip input.rows).toList.map fun (w, c) => ⟨w.toNat, fun i => c.getD i 0, 0⟩
+      let free := fun i => input.free.getD i false
+      let p := fun i a => (input.prolongation.getD i #[]).getD a 0
+      return Json.mkObj [
+        ("den", toJson (WindingPilot.Consensus.denominator rows)),
+        ("global", matrixJson coarse (WindingPilot.Consensus.globalGalerkinEntry nodes rows free p)),
+        ("assembled", matrixJson coarse (WindingPilot.Consensus.assembledGalerkinEntry nodes blocks rows free p))]
     return ← evaluateContract kind j input nodes coarse blocks
   checkGridHalo input.blocks input.crops input.gridRows
   let gridStencils : List Stencil := (input.gridWeights.zip input.gridRows).toList.map fun (weight, row) =>

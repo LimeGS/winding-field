@@ -293,4 +293,134 @@ theorem localEnergy_eq_global (nodes : List Nat) (inside : Nat → Bool) (rows :
     centeredEnergy rows (fun s => evaluate nodes s (joinField inside current exterior) - s.target) := by
   simp only [localDeviation_eq_global]
 
+def projectedSample (nodes : List Nat) (s : Sample) (free : Nat → Bool)
+    (p : Galerkin.Transfer) (a : Nat) : Int :=
+  total nodes fun i => s.coeff i * Galerkin.q free p i a
+
+def ownedProjectedSample (block : Galerkin.Block) (s : Sample) (free : Nat → Bool)
+    (p : Galerkin.Transfer) (a : Nat) : Int :=
+  projectedSample block.owned s free p a
+
+/-- Global coarse Galerkin entry `Qᵀ Mᵀ (W diag(w) - w wᵀ) M Q` for one consensus group,
+cleared by the positive group denominator. -/
+def globalGalerkinEntry (nodes : List Nat) (rows : List Sample) (free : Nat → Bool)
+    (p : Galerkin.Transfer) (a b : Nat) : Int :=
+  normalColumn rows (fun s => projectedSample nodes s free p a) (fun s => projectedSample nodes s free p b)
+
+/-- Owned-core plus crop-and-exterior coarse Galerkin assembly for one consensus group.
+Only blocks whose owned core touches at least one sample in the group contribute; exterior free
+endpoints outside the block crop retain their coefficients. -/
+def assembledGalerkinEntry (nodes : List Nat) (blocks : List Galerkin.Block) (rows : List Sample)
+    (free : Nat → Bool) (p : Galerkin.Transfer) (a b : Nat) : Int :=
+  total blocks fun block =>
+    if rows.any (fun s => block.owned.any (fun i => s.coeff i != 0)) then
+      normalColumn rows
+        (fun s => ownedProjectedSample block s free p a)
+        (fun s =>
+          projectedSample (nodes.filter block.inCrop) s free p b +
+          projectedSample (nodes.filter (fun i => !block.inCrop i)) s free p b)
+    else 0
+
+/-- Partitioned two-level coarse assembly for a complete consensus group reproduces each entry
+of the global consensus Galerkin matrix. -/
+theorem assembledGalerkin_eq_global (nodes : List Nat) (blocks : List Galerkin.Block)
+    (rows : List Sample) (free : Nat → Bool) (p : Galerkin.Transfer) (a b : Nat)
+    (partition : (blocks.flatMap Galerkin.Block.owned).Perm nodes) :
+    assembledGalerkinEntry nodes blocks rows free p a b =
+      globalGalerkinEntry nodes rows free p a b := by
+  have perBlock :
+      assembledGalerkinEntry nodes blocks rows free p a b =
+        total blocks fun block =>
+          normalColumn rows
+            (fun s => ownedProjectedSample block s free p a)
+            (fun s => projectedSample nodes s free p b) := by
+    unfold assembledGalerkinEntry
+    apply Galerkin.total_congr_on
+    intro block _hb
+    have splitRight :
+        (fun s =>
+          projectedSample (nodes.filter block.inCrop) s free p b +
+          projectedSample (nodes.filter (fun i => !block.inCrop i)) s free p b) =
+        (fun s => projectedSample nodes s free p b) := by
+      funext s
+      exact Galerkin.split_crop nodes block.inCrop (fun i => s.coeff i * Galerkin.q free p i b)
+    rw [splitRight]
+    by_cases touched : rows.any (fun s => block.owned.any (fun i => s.coeff i != 0)) = true
+    · simp [touched]
+    · have untouch : rows.any (fun s => block.owned.any (fun i => s.coeff i != 0)) = false := by
+        cases h : rows.any (fun s => block.owned.any (fun i => s.coeff i != 0)) <;> simp_all
+      simp only [untouch, Bool.false_eq_true, ↓reduceIte]
+      symm
+      apply total_zero_on
+      intro s hs
+      have zeroCoeff : ∀ i ∈ block.owned, s.coeff i = 0 := by
+        intro i hi
+        by_cases hz : s.coeff i = 0
+        · exact hz
+        · have seen : rows.any (fun r => block.owned.any (fun j => r.coeff j != 0)) = true :=
+            List.any_eq_true.mpr ⟨s, hs, List.any_eq_true.mpr ⟨i, hi, by simp [hz]⟩⟩
+          simp [seen] at untouch
+      have zeroOwned : ownedProjectedSample block s free p a = 0 := by
+        apply total_zero_on
+        intro i hi
+        simp [zeroCoeff i hi]
+      simp [zeroOwned]
+  rw [perBlock]
+  unfold normalColumn globalGalerkinEntry
+  rw [Galerkin.total_swap]
+  apply Galerkin.total_congr_on
+  intro s _hs
+  rw [Galerkin.total_scale_right]
+  congr 1
+  unfold ownedProjectedSample projectedSample
+  rw [Galerkin.total_owned]
+  exact Galerkin.total_perm partition _
+
+/-- After clearing the positive group mass `W`, the consensus coarse Galerkin entry equals
+`W * (M Q)ᵀ diag(w) (M Q) - (wᵀ M Q)ᵀ (wᵀ M Q)` (the rank-one group-mean projection). -/
+theorem globalGalerkin_rank_one (nodes : List Nat) (rows : List Sample) (h : 0 < mass rows)
+    (free : Nat → Bool) (p : Galerkin.Transfer) (a b : Nat) :
+    globalGalerkinEntry nodes rows free p a b =
+      (mass rows : Int) * total rows (fun s =>
+        (s.weight : Int) * (projectedSample nodes s free p a * projectedSample nodes s free p b)) -
+      weightedSum rows (fun s => projectedSample nodes s free p a) *
+        weightedSum rows (fun s => projectedSample nodes s free p b) := by
+  simp only [globalGalerkinEntry, normalColumn, centered, Nat.ne_of_gt h, ↓reduceIte]
+  unfold weightedSum
+  rw [← Galerkin.total_scale, ← Galerkin.total_scale_right, ← total_sub]
+  apply congrArg (total rows)
+  funext s
+  simp only [Int.mul_sub]
+  ac_rfl
+
+/-- Assembled consensus coarse Galerkin matrix is symmetric before solver symmetrization. -/
+theorem assembledGalerkin_symmetric (nodes : List Nat) (blocks : List Galerkin.Block)
+    (rows : List Sample) (free : Nat → Bool) (p : Galerkin.Transfer) (a b : Nat)
+    (partition : (blocks.flatMap Galerkin.Block.owned).Perm nodes) :
+    assembledGalerkinEntry nodes blocks rows free p a b =
+      assembledGalerkinEntry nodes blocks rows free p b a := by
+  rw [assembledGalerkin_eq_global nodes blocks rows free p a b partition,
+      assembledGalerkin_eq_global nodes blocks rows free p b a partition]
+  by_cases hm : mass rows = 0
+  · have zleft : globalGalerkinEntry nodes rows free p a b = 0 := by
+      apply total_zero_on
+      intro s hs
+      simp [weight_zero_of_mass_zero rows hm s hs]
+    have zright : globalGalerkinEntry nodes rows free p b a = 0 := by
+      apply total_zero_on
+      intro s hs
+      simp [weight_zero_of_mass_zero rows hm s hs]
+    rw [zleft, zright]
+  · rw [globalGalerkin_rank_one nodes rows (by omega) free p a b,
+        globalGalerkin_rank_one nodes rows (by omega) free p b a]
+    have quad :
+        total rows (fun s =>
+          (s.weight : Int) * (projectedSample nodes s free p a * projectedSample nodes s free p b)) =
+        total rows (fun s =>
+          (s.weight : Int) * (projectedSample nodes s free p b * projectedSample nodes s free p a)) := by
+      apply congrArg (total rows)
+      funext s
+      ac_rfl
+    rw [quad, Int.mul_comm (weightedSum rows (fun s => projectedSample nodes s free p a))]
+
 end WindingPilot.Consensus

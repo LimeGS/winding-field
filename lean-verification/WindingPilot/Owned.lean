@@ -33,6 +33,7 @@ structure SparseRow where
   weight : Nat
   terms : List (Nat × Int)
   target : Int
+  deriving DecidableEq
 
 def sparseCoeff (terms : List (Nat × Int)) (i : Nat) : Int :=
   total terms fun t => if t.1 = i then t.2 else 0
@@ -220,5 +221,64 @@ theorem checkOwners_sound (n : Nat) (rows : List SparseRow) (free : Nat → Bool
     change free i = true at hf
     rw [← sparseNormal_eq n rows free anchors x i closed]
     simpa [hf] using pass
+
+/-- Accumulate squared normal-equation residuals over one owner slice in a single sparse pass. -/
+def ownerResidualSq (rows : List SparseRow) (free : Nat → Bool) (x : QField)
+    (owner : List Nat) : Int :=
+  let lo := owner.head?.getD 0
+  let hi := owner.getLast?.getD 0
+  let inside := fun j => decide (lo ≤ j ∧ j ≤ hi)
+  let grad := accumulate inside x rows {}
+  total owner fun i =>
+    if free i then
+      let g := if inside i then grad.getD i 0 else sparseNormal rows x i
+      g * g
+    else 0
+
+theorem total_flatten (owners : List (List Nat)) (f : Nat → Int) :
+    total owners (fun owner => total owner f) = total owners.flatten f := by
+  induction owners with
+  | nil => simp
+  | cons o os ih => simp [total_cons, total_append, ih]
+
+theorem ownerResidualSq_sound (n : Nat) (rows : List SparseRow) (free : Nat → Bool)
+    (anchors x : QField) (owner : List Nat)
+    (closed : (rows.all fun r => r.terms.all fun t => decide (t.1 < n)) = true) :
+    ownerResidualSq rows free x owner =
+      total owner fun i =>
+        if free i then
+          let g := normalEntry (sparseProblem n rows free anchors) x i
+          g * g
+        else 0 := by
+  unfold ownerResidualSq
+  apply Galerkin.total_congr_on
+  intro i _hi
+  by_cases hf : free i = true
+  · simp only [hf, ↓reduceIte]
+    have hnorm : (if decide (owner.head?.getD 0 ≤ i ∧ i ≤ owner.getLast?.getD 0) then
+        (accumulate (fun j => decide (owner.head?.getD 0 ≤ j ∧ j ≤ owner.getLast?.getD 0)) x rows {}).getD i 0
+        else sparseNormal rows x i) = normalEntry (sparseProblem n rows free anchors) x i := by
+      split
+      · rename_i inc
+        rw [accumulate_entry _ i inc]
+        simp [sparseNormal_eq n rows free anchors x i closed]
+      · exact sparseNormal_eq n rows free anchors x i closed
+    rw [hnorm]
+  · simp [hf]
+
+theorem ownersResidualSq_global (n : Nat) (rows : List SparseRow) (free : Nat → Bool)
+    (anchors x : QField) (owners : List (List Nat))
+    (closed : (rows.all fun r => r.terms.all fun t => decide (t.1 < n)) = true)
+    (coverage : owners.flatten.Perm (List.range n)) :
+    total owners (ownerResidualSq rows free x) =
+      total (List.range n) fun i =>
+        if free i then
+          let g := normalEntry (sparseProblem n rows free anchors) x i
+          g * g
+        else 0 := by
+  rw [Galerkin.total_congr_on owners _ _ (fun owner _ =>
+    ownerResidualSq_sound n rows free anchors x owner closed)]
+  rw [total_flatten]
+  exact Galerkin.total_perm coverage _
 
 end WindingPilot.Owned

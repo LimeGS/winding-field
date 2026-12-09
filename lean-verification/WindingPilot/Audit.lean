@@ -12,6 +12,7 @@ import WindingPilot.Schwarz
 import WindingPilot.GroupedEnergy
 import WindingPilot.Optimality
 import WindingPilot.DualBound
+import WindingPilot.Resistance
 
 -- Exhaustive inventory of every explicitly named theorem, including helpers.
 #print axioms WindingPilot.Owned.fieldValues_lookup
@@ -271,3 +272,33 @@ import WindingPilot.DualBound
 #print axioms WindingPilot.Owned.coeff_of_no_incidence
 #print axioms WindingPilot.Owned.accumulate_entry
 #print axioms WindingPilot.Owned.checkOwner_eq
+#print axioms WindingPilot.Owned.total_flatten
+#print axioms WindingPilot.Owned.ownerResidualSq_sound
+#print axioms WindingPilot.Owned.ownersResidualSq_global
+#print axioms WindingPilot.Consensus.assembledGalerkin_eq_global
+#print axioms WindingPilot.Consensus.globalGalerkin_rank_one
+#print axioms WindingPilot.Consensus.assembledGalerkin_symmetric
+#print axioms WindingPilot.Resistance.rowTree_lookup
+#print axioms WindingPilot.Resistance.stepTree_lookup
+#print axioms WindingPilot.Resistance.groundCoeff_response
+#print axioms WindingPilot.Resistance.edgeCoeff_response
+#print axioms WindingPilot.Resistance.ownerRhoSum_eq_total
+#print axioms WindingPilot.Resistance.sq_le_sq_right
+#print axioms WindingPilot.Resistance.sq_le_sq_natAbs
+#print axioms WindingPilot.Resistance.weighted_cauchy_two
+#print axioms WindingPilot.Resistance.weighted_cauchy_two_scaled
+#print axioms WindingPilot.Resistance.total_nonneg
+#print axioms WindingPilot.Resistance.weighted_cauchy_sum
+#print axioms WindingPilot.Resistance.cauchy_schwarz
+#print axioms WindingPilot.Resistance.cauchy_schwarz_ones
+#print axioms WindingPilot.Resistance.curvature_eq_neg_residual_dot
+#print axioms WindingPilot.Resistance.step_rowIdx_injective
+#print axioms WindingPilot.Resistance.total_erase
+#print axioms WindingPilot.Resistance.sum_nodup_subset_le
+#print axioms WindingPilot.Resistance.forestPath_spec
+#print axioms WindingPilot.Resistance.curvature_eq_row_sum
+#print axioms WindingPilot.Resistance.path_displacement_bound
+#print axioms WindingPilot.Resistance.feasible_of_validSteps
+#print axioms WindingPilot.Resistance.stationary_unique
+#print axioms WindingPilot.Resistance.resistance_enclosure
+#print axioms WindingPilot.Resistance.checkResistanceOwners_sound

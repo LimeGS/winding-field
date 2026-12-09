@@ -94,7 +94,10 @@ end WindingPilot
         checker().declared_theorems(source + "theorem real : True := by trivial\n")
 
 
-@pytest.mark.parametrize("module", ["Galerkin", "Residual", "Consensus", "Energy", "Schwarz", "GroupedEnergy"])
+@pytest.mark.parametrize(
+    "module",
+    ["Galerkin", "Residual", "Consensus", "Energy", "Schwarz", "GroupedEnergy", "Resistance"],
+)
 def test_model_namespace_is_qualified_and_must_match_its_end(module):
     ns = f"WindingPilot.{module}"
     source = f"namespace {ns}\ntheorem agrees : True := by trivial\nend {ns}"

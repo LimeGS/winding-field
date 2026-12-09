@@ -5,6 +5,10 @@ versions follow the GitHub releases.
 
 ## [Unreleased]
 
+### Added
+- Proved consensus-group rank-1 coarse Galerkin assembly, symmetry, and crop-versus-global equivalence in `lean-verification/WindingPilot/Consensus.lean`, exposed `"consensus-galerkin"` in `galerkin_bridge`, and verified numerical parity against `CoarseSpace.add_block` in `test_galerkin_bridge.py`.
+- Added per-owner partitioned squared free-residual proofs (`WindingPilot.Owned`) and the `sqrt`-free spanning-forest resistance `L∞` error-bound verifier (`WindingPilot.Resistance`, `resistance_max_error_turns` in `certificate_chunks.py` and `certify_field.py`), supporting large FP32/FP64 volumes, `BlockStore` checkpoints, and soft 1-node ground pins without an external exact minimizer witness (`280` audited declarations total).
+
 ### Changed
 - Converted the 13 concrete test vectors in `lean-verification/WindingPilot/Examples.lean` from `theorem` to `example` and deduplicated shared `total_*` summation helpers into `WindingPilot.Galerkin`.
 - Tightened `lean-verification/WindingPilot/Galerkin.lean` and `galerkin_bridge` so nearest-neighbour `gridStencils` use `cropAssembledEntry` without exterior reads under the `halo ≥ 1` invariant (`CropCoversOwnedStencils`), with an explicit `halo_zero_drops_coupling` counterexample, while arbitrary-range pair rows use explicit exterior free/fixed reads.

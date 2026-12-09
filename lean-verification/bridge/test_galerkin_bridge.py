@@ -287,3 +287,93 @@ def test_galerkin_bridge_rejects_invalid_geometry(invalid):
         [str(BRIDGE)], input=json.dumps(fixture) + "\n", text=True, capture_output=True, check=False, timeout=90
     )
     assert reply.returncode != 0
+
+
+@pytest.mark.parametrize("chunk", [2, 3])
+def test_consensus_galerkin_matches_coarse_space(chunk):
+    fixture = _exact_fixture(chunk)
+    nodes = list(np.ndindex(SHAPE))
+    index = {node: i for i, node in enumerate(nodes)}
+    free = np.asarray(fixture["free"]).reshape(SHAPE)
+
+    # Include fixed exterior endpoint, cross-block interpolated pair, and x=0 local-only sample.
+    s0_nodes = [index[z, y, x] for z in (0, 1) for y in (0, 1) for x in (0, 1)] + [index[FIXED_ZYX]]
+    s0_coeffs = [1.0 / ROW_SCALE] * 8 + [-1.0]
+    s1_nodes = [index[1, 0, 1], index[0, 1, 4], index[0, 1, 5]]
+    s1_coeffs = [1.0, -0.5, -0.5]
+    s2_nodes = [index[0, 0, 0]]
+    s2_coeffs = [1.0]
+
+    def dense_row(nids, coeffs):
+        row = [0] * len(nodes)
+        for nid, coeff in zip(nids, coeffs, strict=True):
+            row[nid] = int(round(coeff * ROW_SCALE))
+        return row
+
+    weights = [1, 3, 4]
+    query = {
+        "contract": "consensus-galerkin",
+        "blocks": fixture["blocks"],
+        "crops": fixture["crops"],
+        "free": fixture["free"],
+        "weights": weights,
+        "rows": [
+            dense_row(s0_nodes, s0_coeffs),
+            dense_row(s1_nodes, s1_coeffs),
+            dense_row(s2_nodes, s2_coeffs),
+        ],
+        "prolongation": fixture["prolongation"],
+    }
+    reply = subprocess.run([str(BRIDGE)], input=json.dumps(query) + "\n", text=True, capture_output=True, check=True)
+    lean = json.loads(reply.stdout)
+    assert lean["den"] == sum(weights)
+    assert lean["assembled"] == lean["global"]
+    assembled = np.asarray(lean["assembled"])
+    np.testing.assert_array_equal(assembled, assembled.T)
+
+    def pad(values, fill):
+        return values + [fill] * (len(s0_nodes) - len(values))
+
+    constraints = StencilConstraints(
+        [s0_nodes, pad(s1_nodes, s1_nodes[0]), pad(s2_nodes, s2_nodes[0])],
+        [s0_coeffs, pad(s1_coeffs, 0.0), pad(s2_coeffs, 0.0)],
+        SHAPE,
+        weights=weights,
+        targets=[0.0, 0.0, 0.0],
+        groups=[0, 0, 0],
+    )
+    space = CoarseSpace(SHAPE, factor=2)
+    zero_values = np.zeros(len(nodes), dtype=np.float64)
+    for lo_x in range(0, SHAPE[2], chunk):
+        hi_x = lo_x + chunk
+        low = np.array([0, 0, lo_x])
+        high = np.array([SHAPE[0], SHAPE[1], hi_x])
+        clo = np.array([0, 0, max(0, lo_x - 1)])
+        chi = np.array([SHAPE[0], SHAPE[1], min(SHAPE[2], hi_x + 1)])
+        template = constraints.prepare(clo, chi)
+        assert template is not None
+        ext_row, ext_node, ext_coeff = template.exterior()
+        rows = template.restrict(lambda ids: zero_values[ids])
+        crop_shape = tuple(int(b - a) for a, b in zip(clo, chi))
+        space.add_block(
+            clo,
+            low,
+            high,
+            np.zeros(crop_shape),
+            free[clo[0] : chi[0], clo[1] : chi[1], clo[2] : chi[2]],
+            rows,
+            slab=1,
+            exterior=(ext_row, ext_node, free.ravel()[ext_node], ext_coeff),
+        )
+    raw = space.matrix.toarray()
+    np.testing.assert_array_equal(raw, raw.T)
+    np.testing.assert_array_equal(raw * (lean["den"] * (ROW_SCALE * P_SCALE) ** 2), assembled)
+
+    zero_query = {**query, "weights": [0, 0, 0]}
+    zero_reply = subprocess.run(
+        [str(BRIDGE)], input=json.dumps(zero_query) + "\n", text=True, capture_output=True, check=True
+    )
+    zero_lean = json.loads(zero_reply.stdout)
+    assert zero_lean["den"] == 1
+    assert zero_lean["global"] == [[0] * 16 for _ in range(16)]
+    assert zero_lean["assembled"] == zero_lean["global"]

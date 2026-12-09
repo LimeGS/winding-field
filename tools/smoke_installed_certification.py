@@ -55,7 +55,44 @@ def main():
                     raise RuntimeError(run.stdout + run.stderr)
                 if expected and options and receipt["owner_count"] != 3:
                     raise RuntimeError(f"expected three single-node owners: {receipt}")
-        print("Installed monolithic and per-owner verifiers accepted the minimizer and rejected a perturbed field.")
+        resistance_request = root / "resistance_request.json"
+        resistance_request.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "property": "resistance_max_error_turns",
+                    "spec_sha256": hashlib.sha256(spec.read_bytes()).hexdigest(),
+                    "tolerance": "1/16",
+                    "raw_units_per_turn": 1,
+                }
+            )
+        )
+        res_cmd = [
+            sys.executable,
+            "-I",
+            "-m",
+            "field_certification",
+            str(spec),
+            str(field),
+            "--request",
+            str(resistance_request),
+            "--block-nodes",
+            "1",
+        ]
+        for value, expected in ((3.0, True), (3.5, False)):
+            np.save(field, np.array([[[0.0, 1.0, value]]], dtype=np.float32))
+            run = subprocess.run(res_cmd, cwd=root, capture_output=True, text=True, check=False)
+            if not run.stdout:
+                raise RuntimeError(run.stderr)
+            receipt = json.loads(run.stdout)
+            if (run.returncode == 0) != expected or receipt["certified"] != expected:
+                raise RuntimeError(run.stdout + run.stderr)
+            if expected and receipt["owner_count"] != 3:
+                raise RuntimeError(f"expected three single-node owners: {receipt}")
+        print(
+            "Installed monolithic, per-owner, and resistance error verifiers accepted valid fields "
+            "and rejected perturbed fields."
+        )
 
 
 if __name__ == "__main__":

@@ -63,9 +63,9 @@ theorem assembled_norm_eq_global (nodes : List Nat) (rows : List Residual.Row)
     assembledNormSq nodes rows groups blocks free field = globalNormSq nodes rows groups free field := by
   unfold assembledNormSq globalNormSq
   rw [← total_perm partition, ← total_owned]
-  apply Residual.total_congr_on
+  apply Galerkin.total_congr_on
   intro b hb
-  apply Residual.total_congr_on
+  apply Galerkin.total_congr_on
   intro i hi
   have member := partition.mem_iff.mp (List.mem_flatMap.mpr ⟨b, hb, hi⟩)
   rw [local_eq_global _ _ _ _ _ _ _ member (crops b hb i hi)]

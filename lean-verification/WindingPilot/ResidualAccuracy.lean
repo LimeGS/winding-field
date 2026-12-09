@@ -212,7 +212,7 @@ theorem equation (p : Problem) (x y : QField) (i : Nat) (hx : Feasible p x) (hy 
   change -(y.den : Int) * normalEntry p x i =
     total p.rows (fun r => (r.weight : Int) * r.coeff i * Energy.response p.nodes r (displacement x y))
   simp only [response_displacement, Int.mul_sub]
-  rw [Consensus.total_sub]
+  rw [Galerkin.total_sub]
   have fact (z : QField) (k : Int) :
     total p.rows (fun r => (r.weight : Int) * r.coeff i * (k * deviation p z r)) =
       k * normalEntry p z i := by

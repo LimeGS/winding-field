@@ -12,6 +12,9 @@ private structure Input where
   free : Array Bool
   weights : Array Int
   rows : Array (Array Int)
+  gridWeights : Array Int
+  gridRows : Array (Array Int)
+  hasGridRows : Bool
   prolongation : Array (Array Int)
   coarseSize : Nat
 
@@ -43,20 +46,46 @@ private def checkWidth (name : String) (matrix : Array (Array Int)) (width : Nat
   for row in matrix do
     if row.size != width then throw s!"each row of {name} must have {width} entries"
 
+private def checkGridHalo (blocks : Array (Array Nat)) (crops : Array (Array Bool))
+    (gridRows : Array (Array Int)) : Except String Unit := do
+  for (block, crop) in blocks.zip crops do
+    for row in gridRows do
+      let mut touches := false
+      for node in block do
+        if row.getD node 0 != 0 then
+          touches := true
+      if touches then
+        for j in [:row.size] do
+          if row.getD j 0 != 0 && !(crop.getD j false) then
+            throw s!"crop misses stencil neighbour {j} of owned fine node (halo < 1)"
+
 private def parseInput (j : Json) : Except String Input := do
   let blocks : Array (Array Nat) ← fromJson? (← j.getObjVal? "blocks")
   let cropNodes : Array (Array Nat) ← fromJson? (← j.getObjVal? "crops")
   let free : Array Bool ← fromJson? (← j.getObjVal? "free")
-  let weights : Array Int ← fromJson? (← j.getObjVal? "weights")
-  let rows : Array (Array Int) ← fromJson? (← j.getObjVal? "rows")
+  let hasGridRows := (j.getObjVal? "grid_rows").isOk || (j.getObjVal? "grid_weights").isOk
+  let (gridWeights, gridRows) ← if hasGridRows then do
+      let gw : Array Int ← fromJson? (← j.getObjVal? "grid_weights")
+      let gr : Array (Array Int) ← fromJson? (← j.getObjVal? "grid_rows")
+      pure (gw, gr)
+    else
+      pure (#[], #[])
+  let (weights, rows) ← if hasGridRows && !(j.getObjVal? "rows").isOk && !(j.getObjVal? "weights").isOk then
+      pure (#[], #[])
+    else do
+      let w : Array Int ← fromJson? (← j.getObjVal? "weights")
+      let r : Array (Array Int) ← fromJson? (← j.getObjVal? "rows")
+      pure (w, r)
   let prolongation : Array (Array Int) ← fromJson? (← j.getObjVal? "prolongation")
   if weights.size != rows.size then throw "weights must have one entry per row"
+  if gridWeights.size != gridRows.size then throw "grid_weights must have one entry per grid_row"
   if prolongation.size != free.size then throw "prolongation must have one row per fine node"
   let coarseSize := (prolongation.getD 0 #[]).size
   checkWidth "rows" rows free.size
+  checkWidth "grid_rows" gridRows free.size
   checkWidth "prolongation" prolongation coarseSize
   let crops ← checkGeometry blocks cropNodes free.size
-  return { blocks, crops, free, weights, rows, prolongation, coarseSize }
+  return { blocks, crops, free, weights, rows, gridWeights, gridRows, hasGridRows, prolongation, coarseSize }
 
 open WindingPilot.Galerkin
 
@@ -164,15 +193,20 @@ def runInput (j : Json) : Except String Json := do
   let blocks : List Block := (input.blocks.zip input.crops).toList.map fun (owned, inside) =>
     { owned := owned.toList, inCrop := fun i => inside.getD i false }
   if let .ok contract := j.getObjVal? "contract" then
+    if input.hasGridRows then throw "grid_rows is only supported for Galerkin matrix mode"
     let kind : String ← fromJson? contract
     return ← evaluateContract kind j input nodes coarse blocks
+  checkGridHalo input.blocks input.crops input.gridRows
+  let gridStencils : List Stencil := (input.gridWeights.zip input.gridRows).toList.map fun (weight, row) =>
+    { weight, coeff := fun i => row.getD i 0 }
   let stencils : List Stencil := (input.weights.zip input.rows).toList.map fun (weight, row) =>
     { weight, coeff := fun i => row.getD i 0 }
   let free := fun i => input.free.getD i false
   let p := fun i a => (input.prolongation.getD i #[]).getD a 0
   return Json.mkObj [
-    ("global", matrixJson coarse (globalEntry nodes stencils free p)),
-    ("assembled", matrixJson coarse (assembledEntry nodes blocks stencils free p))]
+    ("global", matrixJson coarse (globalEntry nodes (gridStencils ++ stencils) free p)),
+    ("assembled", matrixJson coarse (assembledEntry nodes blocks gridStencils stencils free p)),
+    ("cropOnly", matrixJson coarse (cropAssembledEntry nodes blocks (gridStencils ++ stencils) free p))]
 
 end GalerkinBridge
 

@@ -5,24 +5,39 @@ The Lean 4.19 project checks the fibre selector, two-level Schwarz calculations 
 | Contract | What the kernel checks | Model |
 |---|---|---|
 | Fibre pair selection | Binary search and rank lookup reproduce the dense row-major enumeration for the same ranks and a predicate monotone within each row. | [Proof and source correspondence](FIBRE_SELECTOR.md) |
-| Galerkin operator | Assembly over owned fine nodes reproduces each entry of the raw global matrix for weighted grid edges and interpolated fibre-pair rows. The matrix is symmetric. | [Galerkin](WindingPilot/Galerkin.lean) |
+| Galerkin operator | Nearest-neighbour grid edges match global assembly from crop-only reads under `halo ≥ 1` (`CropCoversOwnedStencils`); arbitrary-range pair rows match via explicit exterior free/fixed reads; `halo = 0` drops cross-face couplings (`halo_zero_drops_coupling`). The matrix is symmetric. | [Galerkin](WindingPilot/Galerkin.lean) |
 | Anchored residual and coarse right-hand side | Each owned free node has the global residual. Summing over the owners gives the projected right-hand side and the squared norm, including the fixed reference used across sweeps. | [Residual](WindingPilot/Residual.lean) |
 | Grouped consensus | Restricting a complete group preserves its centered residuals, local normal equations and energy when the exterior contributions are moved into the targets. | [Consensus](WindingPilot/Consensus.lean) |
 | Local and coarse energy steps | The guarded step applied to one committed direction has nonincreasing energy. The proof gives the interaction term for two directions taken from the same field. | [Energy](WindingPilot/Energy.lean) |
 | Exact optimality | A feasible rational field whose weighted normal equations vanish on the free nodes minimizes the affine least-squares objective over every feasible rational field. A positive-weight observation that distinguishes two candidates gives strict inequality. The result also covers complete consensus groups. | [Optimality](WindingPilot/Optimality.lean) |
 | Objective error budget | A feasible candidate, an equilibrated row witness and a rational budget yield a checkable upper bound on the candidate’s excess energy over every feasible rational field. | [Dual bound](WindingPilot/DualBound.lean) |
 
+## Declaration breakdown and runtime trust boundary
+
+`scripts/check_axioms.py` audits **250** named `theorem`/`lemma` declarations across `WindingPilot/*.lean` (`propext`, `Classical.choice`, `Quot.sound` only; zero `sorry`/`axiom`/`opaque`), alongside **13** non-theorem `example` regression vectors in [`Examples.lean`](WindingPilot/Examples.lean):
+
+| Role | Count | Modules & Scope |
+|---|---|---|
+| Core solver & field-certificate contracts | **54** *(~50 core contracts)* | Primary end-to-end theorems across `Galerkin` (`7`, incl. `cropAssembled_eq_global`, `assembled_eq_global`, `assembled_symmetric`, `halo_zero_drops_coupling`), `Residual` (`7`), `Consensus` (`6`), `Schwarz` (`3`), `Energy` (`8`), `GroupedEnergy` (`3`), `Optimality` (`6`, incl. `stationary_global_minimum`), `DualBound` (`5`), `Owned` (`2`: `minimum_of_owned`, `checkOwners_sound`), `ResidualAccuracy` (`3`), `Robust` (`2`), `Arrival` (`2`). |
+| Supporting algebraic, sum & structure lemmas | **141** | Reusable `total_*` list-sum/permutation lemmas, common-denominator clearing, nonnegativity, and `Std.TreeMap` / `FieldValues` lookup invariants across the same 12 modules (built over Lean `Std` without Mathlib). |
+| Fibre-pair preprocessing & unranking | **55** | Triangular lower-bound unranking, rank injectivity, and deterministic greedy selection across `Core` (`20`), `Properties` (`21`), `Search` (`4`), and `Unrank` (`10`). |
+| Concrete unit-test vectors (excluded from count) | **0** *(13 `example` checks)* | [`Examples.lean`](WindingPilot/Examples.lean) checks fixed binary inputs at compile time (`lake build`) as `example` declarations so test vectors do not inflate the `250` audited theorem count. |
+
+**Online solver vs. offline Lean verifier:**
+* **Production solver runtime ([`src/field_accuracy.py`](../src/field_accuracy.py)):** Checks convergence and per-run field accuracy online on full GPU/FP32 solves via outward-rounded IEEE-754 `float64` interval arithmetic over the discrete operator, Laplacian stiffness spectral bounds, and `_field_error_factor`. It does **not** invoke Lean at solver runtime.
+* **Offline exact verifier (`scripts/certify_field.py` / `python -m field_certification`):** Re-checks a saved problem specification and candidate field (typically small-to-medium regression volumes or partitioned owned blocks) by quantizing to exact rationals and emitting a self-contained Lean 4 proof checked cleanly by `lake` and `scripts/check_axioms.py`.
+
 ## Schwarz operator
 
 Let `C[r,i]` be the signed coefficient on fine node `i` for row `r`, and `w[r]` its weight. For a grid edge the coefficients are +1 and −1, and the weight is the mean of the two node weights. A fibre pair contributes the difference of its two interpolation stencils. Let `P` be the prolongator from coarse to fine nodes. Define `Q[i,a]` as `P[i,a]` for a free node and zero for a prescribed node. The values prescribed by the anchors belong to the right-hand side. Their mask determines which rows of `P` contribute to the matrix.
 
 * `globalEntry` constructs the fine entries from all rows and evaluates the dense product `Qᵀ (Cᵀ diag(w) C) Q`.
-* `assembledEntry` takes one block at a time. The left projected stencil uses only its owned nodes. The right projected stencil is the sum over its crop and the rest of the fine grid. An exterior **free** node retains its coefficient. An exterior **fixed** node contributes zero.
-* `assembled_eq_global` proves these two independently defined calculations agree when concatenating the blocks’ owned lists gives a permutation of the fine nodes. The executable uses `0, …, n−1`, checks exactly one owner per node, and checks that every crop contains its owned nodes. Crops may overlap.
-* `assembled_symmetric` proves symmetry before the solver filters weakly supported coarse nodes or explicitly symmetrizes the matrix.
+* `cropAssembledEntry` reads only within each block’s crop (`b.inCrop`), matching production’s finite crop buffer. `cropAssembled_eq_global` proves it equals `globalEntry` when `CropCoversOwnedStencils` holds (`halo ≥ 1` for grid edges so any stencil touching an owned node stays inside that block’s crop) and blocks partition the fine nodes. `halo_zero_drops_coupling` gives an explicit 2-node counterexample where `halo = 0` drops cross-block coarse couplings.
+* `assembledEntry` splits nearest-neighbour `gridStencils` (evaluated purely via `cropAssembledEntry` under `CropCoversOwnedStencils`) from arbitrary-range fibre-pair `stencils` (evaluated via `exteriorAssembledEntry`, reading the crop plus explicit exterior **free** coefficients while zeroing exterior **fixed** nodes).
+* `assembled_eq_global` and `assembled_symmetric` prove exact equality with `globalEntry` and symmetry before the solver filters weakly supported coarse nodes or explicitly symmetrizes the matrix.
 * `global_scaled` proves the common-denominator scaling law. Multiplying all weights by `s_w`, all row coefficients by `s_c` and all prolongation coefficients by `s_p` multiplies each entry by `s_w (s_c s_p)²`. This lets the bridge compare exact integer numerators for small rational problems.
 
-The formal domain is unbounded integers with the common-denominator interpretation above. The correspondence with Python is tested on raw `COARSE_OPERATOR.npz` checkpoints from [solve_blocks](../src/block_solver.py). The fixtures specify the fine edges, fibre coefficients, anchor mask, crops and interpolation independently of the core. They exercise a fixed exterior endpoint, a free exterior endpoint, two ownership partitions, a short final coarse interval, and an interior fine node that interpolates all eight coarse corners. The chosen binary fractions permit exact comparisons with the FP64 output. The matrix theorem concerns independent rows. Group-mean elimination has its own model below.
+The formal domain is unbounded integers with the common-denominator interpretation above. The correspondence with Python is tested on raw `COARSE_OPERATOR.npz` checkpoints from [solve_blocks](../src/block_solver.py), separating nearest-neighbour grid edges (`grid_rows`, checked for `halo ≥ 1`) from interpolated fibre pairs (`rows`). The fixtures verify a fixed exterior endpoint, a free exterior endpoint, two ownership partitions, a short final coarse interval, crop-only `halo = 1` vs. dropped-coupling `halo = 0`, and an interior fine node interpolating all eight coarse corners.
 
 ## Anchored residual and sweep denominator
 
@@ -82,12 +97,12 @@ The audit inventories named theorems and lemmas in `WindingPilot/*.lean`. It che
 their transitive axioms against `propext`, `Classical.choice` and `Quot.sound`.
 Generated field proofs are checked on each verifier invocation.
 
-For the raw Galerkin matrix, each JSONL input line to `lean-verification/.lake/build/bin/galerkin_bridge` supplies `blocks` and `crops` (lists of fine-node ids), `free` (a Boolean mask), `weights`, `rows` (one coefficient vector per weight), and `prolongation` (one vector per fine node). Its output contains the integer matrices `global` and `assembled`.
+For the raw Galerkin matrix, each JSONL input line to `lean-verification/.lake/build/bin/galerkin_bridge` supplies `blocks` and `crops` (lists of fine-node ids), `free` (a Boolean mask), optional `grid_weights` and `grid_rows` (nearest-neighbour grid stencil edges requiring `halo ≥ 1` on `crops`), `weights` and `rows` (arbitrary-range pair rows or fallback rows), and `prolongation` (one vector per fine node). Its output contains the integer matrices `global`, `assembled` (two-part assembly using crop-only reads for `grid_rows` and exterior reads for `rows`), and `cropOnly` (crop-only assembly across all rows).
 
-For example, fine node 1 is fixed in the following two-node grid. Both calculations give `[[3]]`.
+For example, fine node 1 is fixed in the following two-node grid. Both `global` and `assembled` give `[[3]]` (`cropOnly` omits the cross-block coupling when `rows` spans outside crops at `halo = 0`, whereas passing the edge in `grid_rows` rejects `halo < 1`).
 
 ```json
-{"blocks":[[0],[1]],"crops":[[0],[1]],"free":[true,false],"weights":[3],"rows":[[1,-1]],"prolongation":[[1],[1]]}
+{"blocks":[[0],[1]],"crops":[[0],[1]],"free":[true,false],"grid_weights":[],"grid_rows":[],"weights":[3],"rows":[[1,-1]],"prolongation":[[1],[1]]}
 ```
 
 The same executable accepts a `contract` field for the other Schwarz calculations. The mixed modes accept a `groups` label per row. Use `-1` for an independent observation and any nonnegative integer, including zero, for a consensus group. Mixed inputs require nonnegative weights. Each mode also reads per-row `targets` and per-node `prescribed`, `stored`, `correction` and `pending`.

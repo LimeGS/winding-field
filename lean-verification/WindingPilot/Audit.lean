@@ -64,30 +64,21 @@ import WindingPilot.DualBound
 #print axioms WindingPilot.policy_length
 #print axioms WindingPilot.policy_output_length
 #print axioms WindingPilot.policy_no_invalid
-#print axioms WindingPilot.example_zero
-#print axioms WindingPilot.example_one
-#print axioms WindingPilot.example_no_eligible
-#print axioms WindingPilot.example_all_eligible
-#print axioms WindingPilot.example_nonmonotone_starts
-#print axioms WindingPilot.example_empty_last
-#print axioms WindingPilot.example_seven
-#print axioms WindingPilot.example_eight
-#print axioms WindingPilot.example_nine
 #print axioms WindingPilot.select_nodup
 #print axioms WindingPilot.select_increasing
 #print axioms WindingPilot.policy_nodup
 #print axioms WindingPilot.policy_increasing
 #print axioms WindingPilot.policy_selected_nodup
 #print axioms WindingPilot.policy_selected_increasing
-#print axioms WindingPilot.example_uneven_monotone
-#print axioms WindingPilot.example_policy_seven
-#print axioms WindingPilot.example_policy_eight
-#print axioms WindingPilot.example_policy_nine
 
 #print axioms WindingPilot.Galerkin.total_nil
 #print axioms WindingPilot.Galerkin.total_cons
 #print axioms WindingPilot.Galerkin.total_add
+#print axioms WindingPilot.Galerkin.total_sub
 #print axioms WindingPilot.Galerkin.total_zero
+#print axioms WindingPilot.Galerkin.total_zero_on
+#print axioms WindingPilot.Galerkin.total_filter_zero
+#print axioms WindingPilot.Galerkin.total_congr_on
 #print axioms WindingPilot.Galerkin.total_scale
 #print axioms WindingPilot.Galerkin.total_scale_right
 #print axioms WindingPilot.Galerkin.total_swap
@@ -99,6 +90,13 @@ import WindingPilot.DualBound
 #print axioms WindingPilot.Galerkin.move_inner_sum
 #print axioms WindingPilot.Galerkin.product_of_totals
 #print axioms WindingPilot.Galerkin.global_factored
+#print axioms WindingPilot.Galerkin.globalEntry_append
+#print axioms WindingPilot.Galerkin.rowColumn_zero_of_not_touchesOwned
+#print axioms WindingPilot.Galerkin.crop_rowColumn_eq_global
+#print axioms WindingPilot.Galerkin.cropAssembled_eq_global
+#print axioms WindingPilot.Galerkin.cropAssembled_symmetric
+#print axioms WindingPilot.Galerkin.halo_zero_drops_coupling
+#print axioms WindingPilot.Galerkin.exteriorAssembled_eq_global
 #print axioms WindingPilot.Galerkin.assembled_eq_global
 #print axioms WindingPilot.Galerkin.assembled_symmetric
 #print axioms WindingPilot.Galerkin.global_scaled
@@ -108,10 +106,7 @@ import WindingPilot.DualBound
 #print axioms WindingPilot.Residual.materialize_preserves_read
 #print axioms WindingPilot.Residual.reference_from_sweep
 #print axioms WindingPilot.Residual.crop_row_defect
-#print axioms WindingPilot.Residual.total_filter_zero
-#print axioms WindingPilot.Residual.total_sub
 #print axioms WindingPilot.Residual.local_eq_global
-#print axioms WindingPilot.Residual.total_congr_on
 #print axioms WindingPilot.Residual.owned_residual_sum
 #print axioms WindingPilot.Residual.assembled_rhs_eq_global
 #print axioms WindingPilot.Residual.assembled_norm_sq_eq_global
@@ -121,7 +116,6 @@ import WindingPilot.DualBound
 #print axioms WindingPilot.Residual.rhs_shift_galerkin_column
 
 #print axioms WindingPilot.Consensus.denominator_pos
-#print axioms WindingPilot.Consensus.total_sub
 #print axioms WindingPilot.Consensus.weightedSum_sub
 #print axioms WindingPilot.Consensus.centered_sub
 #print axioms WindingPilot.Consensus.evaluate_split
@@ -129,7 +123,6 @@ import WindingPilot.DualBound
 #print axioms WindingPilot.Consensus.localResidual_eq_global
 #print axioms WindingPilot.Consensus.normalColumn_sub
 #print axioms WindingPilot.Consensus.localEquation_eq_global
-#print axioms WindingPilot.Consensus.total_zero_on
 #print axioms WindingPilot.Consensus.globalEquation_zero_of_no_column
 #print axioms WindingPilot.Consensus.weight_zero_of_mass_zero
 #print axioms WindingPilot.Consensus.zero_mass_residual

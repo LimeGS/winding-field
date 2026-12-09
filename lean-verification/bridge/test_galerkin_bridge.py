@@ -42,7 +42,7 @@ def _exact_fixture(chunk):
     nodes = list(np.ndindex(SHAPE))  # C-order flat ZYX convention used by the checkpoint.
     index = {node: i for i, node in enumerate(nodes)}
     nodal_weights = [2 * (1 + z + 2 * y + 3 * x) for z, y, x in nodes]
-    rows, row_weights = _grid_edge_rows(nodes, nodal_weights, ROW_SCALE)
+    grid_rows, grid_weights = _grid_edge_rows(nodes, nodal_weights, ROW_SCALE)
 
     # a=(.5,.5,.5) has uniform octant weights, b is the exact, prescribed distant node.
     fixed_pair = [0] * len(nodes)
@@ -53,8 +53,8 @@ def _exact_fixture(chunk):
     free_pair = [0] * len(nodes)
     free_pair[index[1, 0, 1]] = ROW_SCALE
     free_pair[index[0, 1, 4]] = free_pair[index[0, 1, 5]] = -ROW_SCALE // 2
-    rows.extend([fixed_pair, free_pair])
-    row_weights.extend([3, 5])
+    rows = [fixed_pair, free_pair]
+    row_weights = [3, 5]
 
     x_interpolation = [[2, 0, 0, 0], [1, 1, 0, 0], [0, 2, 0, 0], [0, 1, 1, 0], [0, 0, 2, 0], [0, 0, 0, 2]]
     prolongation = []
@@ -72,18 +72,22 @@ def _exact_fixture(chunk):
         "blocks": owned,
         "crops": crops,
         "free": [node != FIXED_ZYX for node in nodes],
+        "grid_weights": grid_weights,
+        "grid_rows": grid_rows,
         "weights": row_weights,
         "rows": rows,
         "prolongation": prolongation,
     }
 
 
-def _lean_matrix(fixture):
+def _lean_matrix(fixture, *, expect_crop_only=False):
     reply = subprocess.run(
         [str(BRIDGE)], input=json.dumps(fixture) + "\n", text=True, capture_output=True, check=True, timeout=90
     )
     expected = json.loads(reply.stdout)
     assert expected["assembled"] == expected["global"]
+    if expect_crop_only:
+        assert expected["cropOnly"] == expected["global"]
     return expected["global"]
 
 
@@ -161,16 +165,113 @@ def test_trilinear_galerkin_matches_lean_on_all_eight_corners():
     p = [[prod(2 - abs(i - 2 * k) for i, k in zip(node, corner)) for corner in corners] for node in nodes]
     assert p[nodes.index((1, 1, 1))] == [1] * 8
     weights = [2 * (1 + z + 3 * y + 5 * x) for z, y, x in nodes]
-    rows, row_weights = _grid_edge_rows(nodes, weights, row_scale=1)
+    grid_rows, grid_weights = _grid_edge_rows(nodes, weights, row_scale=1)
     free = [node != (0, 1, 2) for node in nodes]
     block = list(range(len(nodes)))
     expected = _lean_matrix(
-        {"blocks": [block], "crops": [block], "free": free, "weights": row_weights, "rows": rows, "prolongation": p}
+        {
+            "blocks": [block],
+            "crops": [block],
+            "free": free,
+            "grid_weights": grid_weights,
+            "grid_rows": grid_rows,
+            "weights": [],
+            "rows": [],
+            "prolongation": p,
+        },
+        expect_crop_only=True,
     )
     space = CoarseSpace(shape, factor=2)
     lo = np.zeros(3, dtype=int)
     space.add_block(lo, lo, np.array(shape), np.reshape(weights, shape), np.reshape(free, shape), rows=None, slab=1)
     np.testing.assert_array_equal(space.matrix.toarray() * 8**2, expected)
+
+
+def test_halo_zero_grid_edges_rejected_and_drop_coarse_couplings():
+    minimal = {
+        "blocks": [[0], [1]],
+        "crops": [[0], [1]],
+        "free": [True, True],
+        "grid_weights": [1],
+        "grid_rows": [[1, -1]],
+        "weights": [],
+        "rows": [],
+        "prolongation": [[1, 0], [0, 1]],
+    }
+    rejected = subprocess.run(
+        [str(BRIDGE)], input=json.dumps(minimal) + "\n", text=True, capture_output=True, check=False, timeout=90
+    )
+    assert rejected.returncode != 0
+    assert "halo < 1" in rejected.stderr
+
+    # Without halo >= 1 (or explicit exterior reads), cropOnly matches Lean's counterexample:
+    # diagonal terms from owned rows stay, while cross-face coupling drops to 0.
+    unsplit = dict(minimal, grid_weights=[], grid_rows=[], weights=[1], rows=[[1, -1]])
+    reply = subprocess.run(
+        [str(BRIDGE)], input=json.dumps(unsplit) + "\n", text=True, capture_output=True, check=True, timeout=90
+    )
+    out = json.loads(reply.stdout)
+    assert out["global"] == [[1, -1], [-1, 1]]
+    assert out["assembled"] == out["global"]
+    assert out["cropOnly"] == [[1, 0], [0, 1]]
+
+    # Same contrast on a 3D grid split across x=2 into [0,2) and [2,3):
+    # halo >= 1 preserves cross-face coarse couplings; halo = 0 drops them in both Lean cropOnly and CoarseSpace.
+    shape = (3, 3, 3)
+    nodes = list(np.ndindex(shape))
+    corners = list(np.ndindex((2, 2, 2)))
+    nodal_weights = np.full(shape, 2, dtype=int)
+    grid_rows, grid_weights = _grid_edge_rows(nodes, nodal_weights.ravel().tolist(), row_scale=1)
+    free = np.ones(shape, dtype=bool)
+    p = [[prod(2 - abs(i - 2 * k) for i, k in zip(node, corner)) for corner in corners] for node in nodes]
+    splits = [(0, 2), (2, 3)]
+    owned = [[i for i, (_, _, x) in enumerate(nodes) if lo <= x < hi] for lo, hi in splits]
+    crops_h1 = [[i for i, (_, _, x) in enumerate(nodes) if lo - 1 <= x < hi + 1] for lo, hi in splits]
+    halo1 = _lean_matrix(
+        {
+            "blocks": owned,
+            "crops": crops_h1,
+            "free": free.ravel().tolist(),
+            "grid_weights": grid_weights,
+            "grid_rows": grid_rows,
+            "weights": [],
+            "rows": [],
+            "prolongation": p,
+        },
+        expect_crop_only=True,
+    )
+    halo0_drop = subprocess.run(
+        [str(BRIDGE)],
+        input=json.dumps(
+            {
+                "blocks": owned,
+                "crops": owned,
+                "free": free.ravel().tolist(),
+                "weights": grid_weights,
+                "rows": grid_rows,
+                "prolongation": p,
+            }
+        )
+        + "\n",
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=90,
+    )
+    crop_only = json.loads(halo0_drop.stdout)["cropOnly"]
+    assert crop_only != halo1
+
+    space_h1 = CoarseSpace(shape, factor=2)
+    space_h0 = CoarseSpace(shape, factor=2)
+    for lo_x, hi_x in splits:
+        low = np.array([0, 0, lo_x])
+        high = np.array([3, 3, hi_x])
+        clo = np.array([0, 0, max(0, lo_x - 1)])
+        chi = np.array([3, 3, min(3, hi_x + 1)])
+        space_h1.add_block(clo, low, high, nodal_weights[:, :, clo[2] : chi[2]], free[:, :, clo[2] : chi[2]], None, 1)
+        space_h0.add_block(low, low, high, nodal_weights[:, :, lo_x:hi_x], free[:, :, lo_x:hi_x], None, 1)
+    np.testing.assert_array_equal(space_h1.matrix.toarray() * 8**2, halo1)
+    assert not np.array_equal(space_h0.matrix.toarray(), space_h1.matrix.toarray())
 
 
 @pytest.mark.parametrize("invalid", ["duplicate_owner", "owned_outside_crop"])

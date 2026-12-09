@@ -63,7 +63,7 @@ theorem response_displacement (p : Problem) (x y : QField) (s : Row) :
       (x.den : Int) * total p.nodes (fun i => s.coeff i * y.num i) -
       (y.den : Int) * total p.nodes (fun i => s.coeff i * x.num i) := by
     unfold Energy.response displacement
-    rw [← total_scale, ← total_scale, ← Consensus.total_sub]
+    rw [← total_scale, ← total_scale, ← Galerkin.total_sub]
     apply congrArg (total p.nodes)
     funext i
     simp only [Int.mul_sub]
@@ -88,7 +88,7 @@ theorem feasible_normal_dot_zero (p : Problem) (x y : QField)
     total p.rows (fun s => (s.weight : Int) *
         (deviation p x s * Energy.response p.nodes s (displacement x y))) = 0 := by
   rw [weighted_normal_dot]
-  apply Consensus.total_zero_on
+  apply Galerkin.total_zero_on
   intro i hi
   cases h : p.free i with
   | false => simp [fixed_displacement_zero p x y hx hy i hi h]

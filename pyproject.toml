@@ -70,6 +70,7 @@ py-modules = [
   "physical_grid",
   "sealed_predict",
   "whole_reference",
+  "winding_surface_observations",
 ]
 
 [tool.setuptools.package-data]

@@ -124,6 +124,49 @@ does not fit the volume.
 The prior-seed visual probe selects positive prior pixels; provide a suitable
 foreground prior rather than assuming every nonzero soft score is paper.
 
+### Multi-head winding-surface observations (`winding_phase`)
+
+When `prediction.normal_encoding` is `"winding_phase"`, the solver consumes
+dense volumetric surface probability, unit surface normal (defined up to global
+crop sign), continuous scalar `phase` ($\Delta\phi \approx \pm 1$ turn per wrap),
+and optional L2-normalized per-voxel `embedding` vectors from either:
+
+- `sources.winding_tiles`: a SHA-pinned JSON manifest (`schema: "winding-tiles-v1"`)
+  listing overlapping compressed `.npz` crops (for example `192³` tiles exported
+  with `tools/export_winding_surface_tiles.py`), each verified by its own
+  lower-case `sha256`, `origin_xyz`, and `shape_zyx`. Notice `sources.winding_tiles`
+  only requires `path`, `frame`, and `sha256` (`origin_xyz` / `spacing_xyz` are
+  optional because per-tile geometry lives inside the manifest); OR
+- Stitched 3D/4D volume sources: `sources.ct`, `sources.surface`, `sources.nx`,
+  `sources.ny`, `sources.nz`, `sources.phase`, and optional 4D `sources.embedding`.
+
+With `orientation.mode = "tile_sync"` (or `"radial"` / `"provided"`), the loader
+first aligns per-voxel normals inside every crop to $+\nabla\phi_c$ so each
+crop retains a single binary sign $\sigma_c \in \{-1, +1\}$, solves global
+$\mathbb{Z}_2$ overlap synchronization across intersecting crops (using weighted
+normal cosine and phase correlation, anchoring component polarity against
+`orientation.centerline` when provided), and applies confidence-weighted
+anti-aliased filtering before resampling onto the solver grid.
+
+Under `prediction.normal_encoding = "winding_phase"`, non-nodal runners
+(`tools/run_coherence.py` `global` / `local` / `continuous-pilot` and
+non-nodal `src/whole_reference.py`) additionally accept:
+
+- `constraints.phase_pair_weight` (nonnegative float, default `0`): weight on
+  short-range multi-wrap `Δphase` `StencilConstraints` rows sampled along
+  normals and across gaps within a single tile.
+- `constraints.max_phase_span_turns` (`(0, 6.0]`, default `5.5`): upper phase-span
+  cap matching the short-range reliability horizon of predicted `phase`.
+- `constraints.embedding_pair_weight` (nonnegative float, default `0`): weight on
+  same-sheet `target = 0` tangential pairs with high `embedding` cosine and low
+  `|Δphase|`.
+- `constraints.embedding_min_cosine` (`(-1, 1]`, default `0.85`): cosine floor for
+  intra-sheet `embedding` pairs.
+- `constraints.afv_cut_phase_turns` (`> 0`, default `0.45`) and
+  `constraints.afv_cut_min_cosine` (`[-1, 1]`, default `0.25`): thresholds used
+  by `annotate_fibre_breaks` to insert `break_before` cuts where an AFV polyline
+  jumps across wraps in predicted `phase` / `embedding`.
+
 ## Anchors and reusable caches
 
 A prescribed value, positive reference penalty or absolute observation can

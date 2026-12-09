@@ -7,25 +7,26 @@ The Lean 4.19 project checks the fibre selector, two-level Schwarz calculations 
 | Fibre pair selection | Binary search and rank lookup reproduce the dense row-major enumeration for the same ranks and a predicate monotone within each row. | [Proof and source correspondence](FIBRE_SELECTOR.md) |
 | Galerkin operator | Nearest-neighbour grid edges match global assembly from crop-only reads under `halo ≥ 1` (`CropCoversOwnedStencils`); arbitrary-range pair rows match via explicit exterior free/fixed reads; `halo = 0` drops cross-face couplings (`halo_zero_drops_coupling`). The matrix is symmetric. | [Galerkin](WindingPilot/Galerkin.lean) |
 | Anchored residual and coarse right-hand side | Each owned free node has the global residual. Summing over the owners gives the projected right-hand side and the squared norm, including the fixed reference used across sweeps. | [Residual](WindingPilot/Residual.lean) |
-| Grouped consensus | Restricting a complete group preserves its centered residuals, local normal equations and energy when the exterior contributions are moved into the targets. | [Consensus](WindingPilot/Consensus.lean) |
+| Grouped consensus | Restricting a complete group preserves its centered residuals, local normal equations, centered energy, and rank-1 coarse Galerkin assembly (`assembledGalerkin_eq_global`, `globalGalerkin_rank_one`, `assembledGalerkin_symmetric`) when exterior contributions are handled via targets or exterior reads. | [Consensus](WindingPilot/Consensus.lean) |
 | Local and coarse energy steps | The guarded step applied to one committed direction has nonincreasing energy. The proof gives the interaction term for two directions taken from the same field. | [Energy](WindingPilot/Energy.lean) |
 | Exact optimality | A feasible rational field whose weighted normal equations vanish on the free nodes minimizes the affine least-squares objective over every feasible rational field. A positive-weight observation that distinguishes two candidates gives strict inequality. The result also covers complete consensus groups. | [Optimality](WindingPilot/Optimality.lean) |
 | Objective error budget | A feasible candidate, an equilibrated row witness and a rational budget yield a checkable upper bound on the candidate’s excess energy over every feasible rational field. | [Dual bound](WindingPilot/DualBound.lean) |
+| Resistance error bound | A valid rooted spanning forest (`RowTree`, `StepTree`) with positive integer step resistances and per-owner partitioned free residual sums certifies feasibility, stationary uniqueness, and a `sqrt`-free L∞ error bound (`WithinFieldBudget`) without an external minimizer witness. | [Resistance](WindingPilot/Resistance.lean) |
 
 ## Declaration breakdown and runtime trust boundary
 
-`scripts/check_axioms.py` audits **250** named `theorem`/`lemma` declarations across `WindingPilot/*.lean` (`propext`, `Classical.choice`, `Quot.sound` only; zero `sorry`/`axiom`/`opaque`), alongside **13** non-theorem `example` regression vectors in [`Examples.lean`](WindingPilot/Examples.lean):
+`scripts/check_axioms.py` audits **280** named `theorem`/`lemma` declarations across `WindingPilot/*.lean` (`propext`, `Classical.choice`, `Quot.sound` only; zero `sorry`/`axiom`/`opaque`), alongside **13** non-theorem `example` regression vectors in [`Examples.lean`](WindingPilot/Examples.lean):
 
 | Role | Count | Modules & Scope |
 |---|---|---|
-| Core solver & field-certificate contracts | **54** *(~50 core contracts)* | Primary end-to-end theorems across `Galerkin` (`7`, incl. `cropAssembled_eq_global`, `assembled_eq_global`, `assembled_symmetric`, `halo_zero_drops_coupling`), `Residual` (`7`), `Consensus` (`6`), `Schwarz` (`3`), `Energy` (`8`), `GroupedEnergy` (`3`), `Optimality` (`6`, incl. `stationary_global_minimum`), `DualBound` (`5`), `Owned` (`2`: `minimum_of_owned`, `checkOwners_sound`), `ResidualAccuracy` (`3`), `Robust` (`2`), `Arrival` (`2`). |
-| Supporting algebraic, sum & structure lemmas | **141** | Reusable `total_*` list-sum/permutation lemmas, common-denominator clearing, nonnegativity, and `Std.TreeMap` / `FieldValues` lookup invariants across the same 12 modules (built over Lean `Std` without Mathlib). |
+| Core solver & field-certificate contracts | **64** | Primary end-to-end theorems across `Galerkin` (`7`, incl. `cropAssembled_eq_global`, `assembled_eq_global`, `assembled_symmetric`, `halo_zero_drops_coupling`), `Residual` (`7`), `Consensus` (`9`, incl. `assembledGalerkin_eq_global`, `globalGalerkin_rank_one`, `assembledGalerkin_symmetric`), `Schwarz` (`3`), `Energy` (`8`), `GroupedEnergy` (`3`), `Optimality` (`6`, incl. `stationary_global_minimum`), `DualBound` (`5`), `Owned` (`4`, incl. `minimum_of_owned`, `checkOwners_sound`, `ownerResidualSq_sound`, `ownersResidualSq_global`), `Resistance` (`5`: `feasible_of_validSteps`, `stationary_unique`, `path_displacement_bound`, `resistance_enclosure`, `checkResistanceOwners_sound`), `ResidualAccuracy` (`3`), `Robust` (`2`), `Arrival` (`2`). |
+| Supporting algebraic, sum & structure lemmas | **161** | Reusable `total_*` list-sum/permutation lemmas, Cauchy–Schwarz & weighted path inequalities, common-denominator clearing, nonnegativity, and `Std.TreeMap` / `FieldValues` / `RowTree` / `StepTree` lookup invariants across the same 13 modules (built over Lean `Std` without Mathlib). |
 | Fibre-pair preprocessing & unranking | **55** | Triangular lower-bound unranking, rank injectivity, and deterministic greedy selection across `Core` (`20`), `Properties` (`21`), `Search` (`4`), and `Unrank` (`10`). |
-| Concrete unit-test vectors (excluded from count) | **0** *(13 `example` checks)* | [`Examples.lean`](WindingPilot/Examples.lean) checks fixed binary inputs at compile time (`lake build`) as `example` declarations so test vectors do not inflate the `250` audited theorem count. |
+| Concrete unit-test vectors (excluded from count) | **0** *(13 `example` checks)* | [`Examples.lean`](WindingPilot/Examples.lean) checks fixed binary inputs at compile time (`lake build`) as `example` declarations so test vectors do not inflate the `280` audited theorem count. |
 
 **Online solver vs. offline Lean verifier:**
 * **Production solver runtime ([`src/field_accuracy.py`](../src/field_accuracy.py)):** Checks convergence and per-run field accuracy online on full GPU/FP32 solves via outward-rounded IEEE-754 `float64` interval arithmetic over the discrete operator, Laplacian stiffness spectral bounds, and `_field_error_factor`. It does **not** invoke Lean at solver runtime.
-* **Offline exact verifier (`scripts/certify_field.py` / `python -m field_certification`):** Re-checks a saved problem specification and candidate field (typically small-to-medium regression volumes or partitioned owned blocks) by quantizing to exact rationals and emitting a self-contained Lean 4 proof checked cleanly by `lake` and `scripts/check_axioms.py`.
+* **Offline exact verifier (`scripts/certify_field.py` / `python -m field_certification`):** Re-checks a saved problem specification and candidate field (small-to-medium regression volumes or partitioned owned blocks via `--block-nodes`, including `exact_minimum` and `resistance_max_error_turns`) by quantizing to exact rationals and emitting a self-contained Lean 4 proof checked cleanly by `lake` and `scripts/check_axioms.py`.
 
 ## Schwarz operator
 
@@ -51,7 +52,7 @@ For independent rows mixed with complete consensus groups, each group's normal e
 
 For one group, let `d_s = C_s x − t_s`, `W = Σ w_s` and, when `W > 0`, `μ = Σ w_s d_s / W`. The group normal equation uses `Cᵀ diag(w) (d − μ)`. This is the sign convention for matvec minus rhs. The local model computes matvec and rhs separately after shifting each target by its exterior stencil contribution. If the crop touches a group, its complete list of samples and their weights must participate in the mean. A sample with zero interior coefficients can still affect every interior equation through its target and weight. A group whose coefficients all vanish at a given column contributes zero there. A kernel-checked example gives −3 at an interior column with the complete group and 0 after dropping its exterior sample. [Consensus proof](WindingPilot/Consensus.lean) · [Restriction in the core](../src/constraint_templates.py)
 
-For positive mass the proof represents each centered residual and normal equation by its numerator over `W`. It proves that the physical energy `Σ w_s (d_s − μ)²` is the sum of `w_s w_t (d_s − d_t)²` over **ordered** pairs divided by `2W`. The stored exact centered-energy numerator therefore has denominator `W²`. The model gives an empty or all-zero-weight group denominator one, mean zero, its original unweighted deviations, and zero normal equation and energy. The result applies separately to each complete group with fixed nonnegative weights. Recomputing robust weights changes the objective. [Centered energy and zero-mass theorems](WindingPilot/Consensus.lean)
+For positive mass the proof represents each centered residual and normal equation by its numerator over `W`. It proves that the physical energy `Σ w_s (d_s − μ)²` is the sum of `w_s w_t (d_s − d_t)²` over **ordered** pairs divided by `2W`, and that its coarse Galerkin operator `W Qᵀ Cᵀ (diag(w) − w wᵀ / W) C Q` matches across block-owned assembly (`assembledGalerkin_eq_global`), equals a difference of a positive diagonal term and a rank-1 coupling (`globalGalerkin_rank_one`), and is symmetric (`assembledGalerkin_symmetric`). The stored exact centered-energy numerator therefore has denominator `W²`. The model gives an empty or all-zero-weight group denominator one, mean zero, its original unweighted deviations, zero normal equation and energy, and zero Galerkin matrix. The result applies separately to each complete group with fixed nonnegative weights. Recomputing robust weights changes the objective. [Centered energy, coarse Galerkin, and zero-mass theorems](WindingPilot/Consensus.lean)
 
 ## Conditional energy decrease
 
@@ -112,6 +113,7 @@ The same executable accepts a `contract` field for the other Schwarz calculation
 | `residual` | Independent rows | Physical field, global and owned residuals, projected rhs, current and reference squared norms |
 | `mixed-residual` | `groups` | Physical field, global and owned residual numerators, `den`, current and reference squared-norm numerators over `den²` |
 | `consensus` | One complete group with nonnegative weights | Numerators of global and owned normal equations and their common denominator |
+| `consensus-galerkin` | Nonnegative `weights` and `rows` (no targets) | Common group denominator `den`, exact global and block-assembled coarse Galerkin numerators over `den` |
 | `energy-local` | `activeBlock`, fine-node `direction` and optional `groups` | Committed direction, gain, curvature, rational step, initial energy and post-step numerator |
 | `energy-coarse` | `coarseCorrection` and optional `groups` | Prolonged direction and the same energy quantities |
 
@@ -332,27 +334,36 @@ the merge.
 ### Owner proofs and configured publication
 
 For independently declared affine rows, use `--block-nodes N` with an
-`exact_minimum` request. The checker assigns consecutive flat ZYX indices to owners. A
+`exact_minimum` or `resistance_max_error_turns` request. The checker assigns consecutive flat ZYX indices to owners. A
 `rows_file` object with `path` and `sha256` supplies NDJSON observations. It
 enables owner mode, which defaults to 64 nodes per owner. An `exact_minimum`
 request on more than 64 nodes also selects owner mode automatically when the
-rows are independent and no single `--proof` file is requested.
+rows are independent and no single `--proof` file is requested; `resistance_max_error_turns`
+always runs in owner mode without requiring an external minimizer witness (`--optimum` is rejected).
+
+In `resistance_max_error_turns` mode, Python solves a `sqrt`-free integer-scaled
+Dijkstra spanning forest over hard anchors, soft 1-node ground rows, and
+positive-weight 2-node opposite-sign edges (`build_resistance_tree`), and evaluates
+exact per-owner free residual sums `ownerResidualSq` (`WindingPilot/Owned.lean`)
+alongside per-owner resistance sums `ownerRhoSum` (`WindingPilot/Resistance.lean`).
+This certifies feasibility, stationary uniqueness, and a uniform L∞ error bound
+(`WithinFieldBudget`) directly on FP32/FP64 NPY files or `BlockStore` checkpoints.
 
 The ZIP contains three kinds of replayable Lean source.
 
 - `FieldModel.lean` declares the original sparse affine rows, prescribed
-  anchors and decoded candidate values. Positive common denominators preserve
-  the minimizers. Lean checks that every row index is in bounds. It checks that the
-  balanced lookup tree contains exactly one field/anchor entry per node and
-  that every lookup agrees with the flat ZYX sequence.
-- Each module in `owners/` imports that same model. Lean checks the prescribed
+  anchors and decoded candidate values (plus `RowTree`, `StepTree`, `rhoScale`,
+  `rhoMax`, and `limit` for `resistance_max_error_turns`). Positive common denominators preserve
+  the minimizers. Lean checks that every row index is in bounds and that the
+  balanced lookup trees agree with the flattened row/value sequences.
+- Each module in `owners/` imports that same model. For `exact_minimum`, Lean checks the prescribed
   value on each owned anchor and the global normal equation on each owned free
-  node. A crossing row reads the shared candidate at every endpoint.
-- `GlobalMinimum.lean` imports the owner proofs. Lean checks that the owned
-  index lists concatenate to the entire volume exactly once, then proves the
-  candidate feasible and globally minimizing over rational fields. The
-  [composition theorem](WindingPilot/Owned.lean) proves that the sparse
-  calculation agrees with the original quadratic objective.
+  node; for `resistance_max_error_turns`, Lean checks each owned spanning-forest
+  step (`checkOwnerSteps`), `ownerResidualSq`, and `ownerRhoSum`.
+- `GlobalMinimum.lean` (for `exact_minimum`) or `GlobalErrorBound.lean` (for `resistance_max_error_turns`) imports the owner proofs. Lean checks that the owned
+  index lists concatenate to the entire volume exactly once, then proves global
+  optimality ([`Owned`](WindingPilot/Owned.lean)) or feasibility, uniqueness, and
+  `WithinFieldBudget` ([`Resistance`](WindingPilot/Resistance.lean)).
 
 `owners.jsonl` lists the ranges and proof digests. The receipt records the
 inventory, model and global-proof digests. For a pinned row stream the ZIP also
@@ -367,6 +378,7 @@ lake env lean --root="$proofdir" -DwarningAsError=true -o "$proofdir/FieldModel.
 for f in "$proofdir"/owners/*.lean; do
   lake env lean --root="$proofdir" -DwarningAsError=true -o "${f%.lean}.olean" "$f" || exit 1
 done
+# GlobalMinimum.lean for exact_minimum, or GlobalErrorBound.lean for resistance_max_error_turns
 lake env lean --root="$proofdir" -DwarningAsError=true "$proofdir/GlobalMinimum.lean"
 ```
 

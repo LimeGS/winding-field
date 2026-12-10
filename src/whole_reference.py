@@ -226,9 +226,17 @@ def main():
     p.add_argument("--production", action="store_true", help="use all eligible fibres; never call its scores held-out")
     a = p.parse_args()
     dataset = load_dataset(a.config)
+    from winding_surface_observations import WINDING_MODEL_CONSTRAINTS
+
+    winding_phase = not dataset.get("cache") and dataset.get("prediction", {}).get("normal_encoding") == "winding_phase"
+    allowed_controls = (
+        {"pair_weight"}
+        if a.constraint_mode == "nodal"
+        else {"pair_weight", "pitch_mm", "trace_target"} | (set(WINDING_MODEL_CONSTRAINTS) if winding_phase else set())
+    )
     controls = mode_constraints(
         dataset,
-        {"pair_weight"} if a.constraint_mode == "nodal" else {"pair_weight", "pitch_mm", "trace_target"},
+        allowed_controls,
         "whole-reference " + a.constraint_mode,
     )
     solver_options = dataset.get("solver", {})
@@ -386,7 +394,7 @@ def main():
         )
     else:
         from coherence_pipeline import compile_fibres, match_trace
-        from field_constraints import solve_with_relations
+        from field_constraints import combine_constraints, solve_with_relations
 
         omitted = set(excluded["fibre_ids"])
         lineage = set(map(tuple, excluded["source_lineage"]))
@@ -403,8 +411,39 @@ def main():
                 record["points_xyz"] = native_to_world(record["points_xyz"], dataset["afv"])
                 yield record
 
+        fibre_stream = usable()
+        cut_audit = None
+        model_quad = None
+        model_audit = None
+        if winding_phase:
+            from winding_surface_observations import (
+                annotate_fibre_breaks,
+                compile_winding_model_constraints,
+                load_synchronized_tiles,
+            )
+
+            tiles, signs, _ = load_synchronized_tiles(dataset, meta["origin_xyz"], meta["spacing_xyz"], weights.shape)
+            fibre_stream, cut_audit = annotate_fibre_breaks(
+                fibre_stream,
+                tiles,
+                afv_cut_phase_turns=controls.get("afv_cut_phase_turns", 0.45),
+                afv_cut_min_cosine=controls.get("afv_cut_min_cosine", 0.25),
+            )
+            _, model_quad, model_audit = compile_winding_model_constraints(
+                tiles,
+                signs,
+                meta["origin_xyz"],
+                meta["spacing_xyz"],
+                weights.shape,
+                sheet_step=step,
+                phase_pair_weight=controls.get("phase_pair_weight", 0.0),
+                max_phase_span_turns=controls.get("max_phase_span_turns", 5.5),
+                embedding_pair_weight=controls.get("embedding_pair_weight", 0.0),
+                embedding_min_cosine=controls.get("embedding_min_cosine", 0.85),
+            )
+
         continuous, consensus, compiled = compile_fibres(
-            usable(),
+            fibre_stream,
             meta["origin_xyz"],
             meta["spacing_xyz"],
             weights.shape,
@@ -421,6 +460,13 @@ def main():
         if "trace_target" in controls:
             active, normalization = match_trace(active, controls["trace_target"])
             compiled["common_trace_matching"] = normalization
+        if model_quad is not None:
+            model_quad.save(a.output / "winding_model_constraints.npz")
+            active = combine_constraints([active, model_quad])
+        if cut_audit is not None:
+            compiled["afv_breaks"] = cut_audit
+        if model_audit is not None:
+            compiled["winding_model_constraints"] = model_audit
         active.save(a.output / "continuous_constraints.npz")
         compiled.update(
             mode=a.constraint_mode,

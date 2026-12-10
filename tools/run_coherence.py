@@ -34,10 +34,24 @@ from dataset_config import (
 )
 from evaluation_split import build_fibre_split, validate_fibre_split, write_fibre_fit
 from field_certification import certify_outputs, configured_plan
-from field_constraints import QuadraticConstraints, solve_with_relations
+from field_constraints import QuadraticConstraints, combine_constraints, solve_with_relations
 from field_topology import build_transversal_inventory, geometry_charts
-from paris_data import black_mask, black_value, exterior_faces, load_paris_box, sample_source, save_field
+from paris_data import (
+    black_mask,
+    black_value,
+    exterior_faces,
+    load_paris_box,
+    sample_source,
+    sample_surface_probability,
+    save_field,
+)
 from patch_check import sha256
+from winding_surface_observations import (
+    WINDING_MODEL_CONSTRAINTS,
+    annotate_fibre_breaks,
+    compile_winding_model_constraints,
+    load_synchronized_tiles,
+)
 
 
 def write(path, value):
@@ -57,8 +71,45 @@ def source_hashes():
             "paris_data.py",
             "common.py",
             "physical_grid.py",
+            "winding_surface_observations.py",
         )
     }
+
+
+def _winding_phase_allowed(dataset, base):
+    if not dataset.get("cache") and dataset.get("prediction", {}).get("normal_encoding") == "winding_phase":
+        return set(base) | set(WINDING_MODEL_CONSTRAINTS)
+    return set(base)
+
+
+def _winding_phase_setup(dataset, origin, spacing, shape, fibres, parameters, *, step):
+    if dataset.get("cache") or dataset.get("prediction", {}).get("normal_encoding") != "winding_phase":
+        return fibres, None, None, None
+    tiles, signs, load_meta = load_synchronized_tiles(dataset, origin, spacing, shape)
+    annotated, cut_audit = annotate_fibre_breaks(
+        fibres,
+        tiles,
+        afv_cut_phase_turns=parameters.get("afv_cut_phase_turns", 0.45),
+        afv_cut_min_cosine=parameters.get("afv_cut_min_cosine", 0.25),
+    )
+    model_stencil, model_quad, model_audit = compile_winding_model_constraints(
+        tiles,
+        signs,
+        origin,
+        spacing,
+        shape,
+        sheet_step=step,
+        phase_pair_weight=parameters.get("phase_pair_weight", 0.0),
+        max_phase_span_turns=parameters.get("max_phase_span_turns", 5.5),
+        embedding_pair_weight=parameters.get("embedding_pair_weight", 0.0),
+        embedding_min_cosine=parameters.get("embedding_min_cosine", 0.85),
+    )
+    extra_audit = dict(
+        afv_breaks=cut_audit,
+        winding_model_constraints=model_audit,
+        tile_sync=load_meta["sync"],
+    )
+    return annotated, model_stencil, model_quad, extra_audit
 
 
 def finish(out, result):
@@ -107,6 +158,8 @@ def run_gradient_cases(
     stages=None,
     chart_volume=None,
     parameters=None,
+    extra_constraints=None,
+    extra_audit=None,
 ):
     parameters = parameters or {}
     accuracy = field_accuracy_options(parameters, meta["step"])
@@ -158,6 +211,10 @@ def run_gradient_cases(
         consensus, consensus_norm = match_trace(consensus, parameters["trace_target"])
         nodal, nodal_norm = match_trace(nodal, parameters["trace_target"])
         audit["common_trace_matching"] = dict(pair=pair_norm, consensus=consensus_norm, nodal=nodal_norm)
+    if extra_constraints is not None:
+        extra_constraints.save(out / "winding_model_constraints.npz")
+    if extra_audit:
+        audit.update(extra_audit)
     write(
         out / "constraint-audit.json",
         dict(
@@ -210,6 +267,8 @@ def run_gradient_cases(
         if not charted_available and name == "B4":
             c = None
             robust = None  # Separation-only diagnostic; never reuse uncharted consensus silently.
+        if extra_constraints is not None and name in ("B2", "B3", "B3-R", "B4"):
+            c = combine_constraints([c, extra_constraints])
         started = time.time()
         print(
             "SOLVE",
@@ -508,7 +567,11 @@ def observations(dataset):
 
 
 def global_run(dataset, out, device, production=False, stages=None):
-    mode_constraints(dataset, {"pair_weight", "pitch_mm", "trace_target"}, "global coherence")
+    controls = mode_constraints(
+        dataset,
+        _winding_phase_allowed(dataset, {"pair_weight", "pitch_mm", "trace_target"}),
+        "global coherence",
+    )
     out.mkdir(exist_ok=False)
     afv_identity = validate_afv(dataset)
     target, weights, fixed, m = observations(dataset)
@@ -522,16 +585,28 @@ def global_run(dataset, out, device, production=False, stages=None):
         production=train is None,
         split_assignment_sha256=split["manifest_sha256"] if split is not None else None,
     )
+    params = {**controls, **dataset.get("solver", {})}
+    fibres, _, model_quad, extra_audit = _winding_phase_setup(
+        dataset,
+        m["origin_xyz"],
+        m["spacing_xyz"],
+        weights.shape,
+        real_fibres(dataset["afv"]["path"], train, dataset["afv"]),
+        params,
+        step=m["step"],
+    )
     fields, cases = run_gradient_cases(
         out,
         target,
         weights,
         m,
-        real_fibres(dataset["afv"]["path"], train, dataset["afv"]),
+        fibres,
         device,
         fixed,
         stages=stages or ["B2"],
-        parameters={**dataset.get("constraints", {}), **dataset.get("solver", {})},
+        parameters=params,
+        extra_constraints=model_quad,
+        extra_audit=extra_audit,
     )
     scores = score_fields(dataset, out, fields)
     return finish(
@@ -549,7 +624,11 @@ def global_run(dataset, out, device, production=False, stages=None):
 def continuous_pilot_run(dataset, out, device):
     from coarse_reference import load_external_reference, run_pilot_arrays
 
-    controls = mode_constraints(dataset, {"pair_weight", "pitch_mm", "trace_target"}, "continuous pilot")
+    controls = mode_constraints(
+        dataset,
+        _winding_phase_allowed(dataset, {"pair_weight", "pitch_mm", "trace_target"}),
+        "continuous pilot",
+    )
     out.mkdir(exist_ok=False)
     validate_afv(dataset)
     split = make_split(dataset, out)
@@ -573,8 +652,17 @@ def continuous_pilot_run(dataset, out, device):
         exact_step="field_atol_turns" in dataset.get("solver", {}),
     )
     train = None if split is None else {r["fibre_id"] for r in split["fibres"] if r["split"] == "train"}
-    pair, _, audit = compile_fibres(
+    fibres, _, model_quad, extra_audit = _winding_phase_setup(
+        dataset,
+        lo,
+        h,
+        weights.shape,
         real_fibres(dataset["afv"]["path"], train, dataset["afv"], lo, hi),
+        controls,
+        step=ref_meta["step"],
+    )
+    pair, _, audit = compile_fibres(
+        fibres,
         lo,
         h,
         weights.shape,
@@ -585,6 +673,11 @@ def continuous_pilot_run(dataset, out, device):
     if "trace_target" in controls:
         pair, normalization = match_trace(pair, controls["trace_target"])
         audit["common_trace_matching"] = normalization
+    if model_quad is not None:
+        model_quad.save(out / "winding_model_constraints.npz")
+        pair = combine_constraints([pair, model_quad])
+    if extra_audit:
+        audit.update(extra_audit)
     a, b = audit.pop("a_xyz"), audit.pop("b_xyz")
     np.savez_compressed(out / "physical_pairs.npz", a_xyz=a, b_xyz=b)
     pair.save(out / "continuous.npz")
@@ -657,10 +750,16 @@ def continuous_pilot_run(dataset, out, device):
 def arrival_observations(dataset, origin, spacing, target, ct, step):
     """Build the same physical domain and metric for both B5 entry points."""
     norms = np.linalg.norm(target, axis=-1)
-    material = (
-        sample_source(dataset, "surface", origin, spacing, norms.shape, order=0)
-        > dataset["prediction"]["surface_threshold"]
-    )
+    if "surface" in dataset.get("sources", {}):
+        material = (
+            sample_source(dataset, "surface", origin, spacing, norms.shape, order=0)
+            > dataset["prediction"]["surface_threshold"]
+        )
+    else:
+        material = (
+            sample_surface_probability(dataset, origin, spacing, norms.shape)
+            > dataset["prediction"]["surface_threshold"]
+        )
     black = black_mask(ct, black_value(dataset))
     contradictory = black & material
     air = black & ~material
@@ -725,7 +824,11 @@ def arrival_boundary_run(dataset, out, device=None):
 
 def local_run(dataset, out, device):
     """Geometry/separation and bounded arrival on the configured physical grid."""
-    controls = mode_constraints(dataset, {"pair_weight", "pitch_mm", "trace_target"}, "local coherence")
+    controls = mode_constraints(
+        dataset,
+        _winding_phase_allowed(dataset, {"pair_weight", "pitch_mm", "trace_target"}),
+        "local coherence",
+    )
     out.mkdir(exist_ok=False)
     validate_afv(dataset)
     split = make_split(dataset, out)
@@ -734,9 +837,7 @@ def local_run(dataset, out, device):
     hi = lo + h * np.array(grid["shape_zyx"][::-1])
     target, weights, _pairs, m = load_paris_box(lo, hi, spacing=h, dataset=dataset, shape_zyx=grid["shape_zyx"])
     m["step"] = dataset["sheet_step"]
-    p = sample_source(dataset, "surface", lo, h, weights.shape) * dataset["prediction"]["surface_scale"]
-    if (p < 0).any() or (p > 1).any():
-        raise ValueError("surface_scale must yield probabilities in [0,1]")
+    p = sample_surface_probability(dataset, lo, h, weights.shape)
     ct = sample_source(dataset, "ct", lo, h, weights.shape, order=0)
     norms = np.linalg.norm(target, axis=-1)
     directors = np.divide(target, norms[..., None], out=np.zeros_like(target), where=norms[..., None] > 1e-6)
@@ -768,6 +869,11 @@ def local_run(dataset, out, device):
             ix = [slice(None)] * 3
             ix[axis] = side
             fixed[tuple(ix)] = reference[tuple(ix)]
+    default_source_spacing = (
+        dataset["sources"]["surface"]["spacing_xyz"]
+        if "surface" in dataset["sources"]
+        else m["winding_observations"]["source_spacing_xyz"]
+    )
     inventory = build_transversal_inventory(
         p,
         directors,
@@ -778,7 +884,7 @@ def local_run(dataset, out, device):
         max_profiles=500,
         support=norms > 1e-6,
         profile_step_mm=dataset.get("context", {}).get(
-            "profile_step_mm", min(dataset["sources"]["surface"]["spacing_xyz"]) * dataset["voxel_um"] / 1000
+            "profile_step_mm", min(default_source_spacing) * dataset["voxel_um"] / 1000
         ),
     )
     write(out / "topology.json", inventory)
@@ -786,17 +892,29 @@ def local_run(dataset, out, device):
     np.save(out / "charts.npy", charts)
     write(out / "charts.json", chart_info)
     train = None if split is None else {r["fibre_id"] for r in split["fibres"] if r["split"] == "train"}
+    params = {**controls, **dataset.get("solver", {})}
+    fibres, _, model_quad, extra_audit = _winding_phase_setup(
+        dataset,
+        lo,
+        h,
+        weights.shape,
+        real_fibres(dataset["afv"]["path"], train, dataset["afv"], lo, hi),
+        params,
+        step=m["step"],
+    )
     _fields, cases = run_gradient_cases(
         out,
         target,
         weights,
         m,
-        real_fibres(dataset["afv"]["path"], train, dataset["afv"], lo, hi),
+        fibres,
         device,
         fixed,
         inventory["relations"],
         chart_volume=charts,
-        parameters={**controls, **dataset.get("solver", {})},
+        parameters=params,
+        extra_constraints=model_quad,
+        extra_audit=extra_audit,
     )
     # Bound metric-ray storage without changing the configured physical grid.
     crop = (slice(0, dataset.get("context", {}).get("arrival_max_nodes_per_axis", 32)),) * 3

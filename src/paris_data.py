@@ -318,7 +318,8 @@ def load_paris_box(
 
     prediction = dataset["prediction"]
     centerline_sha = None
-    if dataset["orientation"]["mode"] == "radial":
+    cp = None
+    if "centerline" in dataset.get("orientation", {}):
         centerline = dataset["orientation"]["centerline"]
         centerline_sha = sha256(centerline["path"])
         if centerline.get("sha256", centerline_sha) != centerline_sha or centerline["frame"] != dataset["frame"]:
@@ -327,6 +328,7 @@ def load_paris_box(
         cp = np.array([[p["x"], p["y"], p["z"]] for p in cp], dtype=float)
         if cp.ndim != 2 or cp.shape[1] != 3 or len(cp) < 2 or not np.isfinite(cp).all():
             raise ValueError("centerline must contain at least two finite XYZ points")
+    winding_meta = None
     if prediction["normal_encoding"] == "hemisphere_xy":
         if centerline_sha is None:
             raise ValueError("hemisphere normals require a radial orientation prior")
@@ -343,16 +345,23 @@ def load_paris_box(
         normals /= norm
         if centerline_sha is not None:
             normals = orient_radial(normals, lo, h, cp)
+    elif prediction["normal_encoding"] == "winding_phase":
+        from winding_surface_observations import assemble_winding_observations
+
+        target, weight, winding_meta = assemble_winding_observations(
+            dataset, lo, h, shape, centerline_cp=cp, receipts=receipts
+        )
     else:
         raise ValueError("unsupported normal encoding")
-    if (density < 0).any():
-        raise ValueError("density must be nonnegative")
-    if prediction["normal_encoding"] == "hemisphere_xy" and ((density > 0) & ~normals.any(axis=-1)).any():
-        raise ValueError("positive density has an undefined orientation after hemisphere directors cancel")
-    target = normals.astype(np.float32) * density[..., None]
-    del normals, density
-    det = grab("surface", order=0) > prediction["surface_threshold"]
-    weight = np.where(det, prediction["material_weight"], prediction["background_weight"]).astype(np.float32)
+    if winding_meta is None:
+        if (density < 0).any():
+            raise ValueError("density must be nonnegative")
+        if prediction["normal_encoding"] == "hemisphere_xy" and ((density > 0) & ~normals.any(axis=-1)).any():
+            raise ValueError("positive density has an undefined orientation after hemisphere directors cancel")
+        target = normals.astype(np.float32) * density[..., None]
+        del normals, density
+        det = grab("surface", order=0) > prediction["surface_threshold"]
+        weight = np.where(det, prediction["material_weight"], prediction["background_weight"]).astype(np.float32)
     pairs = []
     used_fibres = set()
     if afv_path:
@@ -406,7 +415,16 @@ def load_paris_box(
         fibre_limit=fiber_limit,
         pair_limit=pair_limit,
     )
+    if winding_meta is not None:
+        meta["winding_observations"] = winding_meta
     return target, weight, pairs, meta
+
+
+def sample_surface_probability(dataset, origin, spacing, shape):
+    """Sample surface probability in [0, 1] from surface source or synchronized winding tiles."""
+    from winding_surface_observations import sample_surface_probability as _sample_prob
+
+    return _sample_prob(dataset, origin, spacing, shape)
 
 
 def save_field(path, field, metadata, info, step=1, *, pilot_candidate=False):

@@ -139,7 +139,7 @@ def load_dataset(path):
                 "background_weight",
             },
             "orientation": {"mode", "centerline"},
-            "sources": {"ct", "surface", "nx", "ny", "nz", "density"},
+            "sources": {"ct", "surface", "nx", "ny", "nz", "density", "phase", "embedding", "winding_tiles"},
             "artifacts": {
                 "split",
                 "reference_field",
@@ -203,26 +203,61 @@ def load_dataset(path):
                 },
                 "holdout settings",
             )
+        winding_constraint_keys = {
+            "phase_pair_weight",
+            "max_phase_span_turns",
+            "embedding_pair_weight",
+            "embedding_min_cosine",
+            "afv_cut_min_cosine",
+            "afv_cut_phase_turns",
+        }
         setting_keys = {
             "solver": {"device", "rtol", "maxiter", "field_atol_turns"},
-            "constraints": {"pair_weight", "pitch_mm", "trace_target", "fiber_limit", "pair_limit"},
+            "constraints": {
+                "pair_weight",
+                "pitch_mm",
+                "trace_target",
+                "fiber_limit",
+                "pair_limit",
+                *winding_constraint_keys,
+            },
         }
         for group, keys in setting_keys.items():
             settings = data.get(group, {})
             if not isinstance(settings, dict) or set(settings) - keys:
                 raise ValueError(f"unknown {group} settings")
-            for key in ("rtol", "field_atol_turns", "pitch_mm", "trace_target"):
+            for key in (
+                "rtol",
+                "field_atol_turns",
+                "pitch_mm",
+                "trace_target",
+                "max_phase_span_turns",
+                "afv_cut_phase_turns",
+            ):
                 if key in settings:
                     positive(settings[key], key)
+            if "max_phase_span_turns" in settings and settings["max_phase_span_turns"] > 6.0:
+                raise ValueError("max_phase_span_turns must be <= 6.0")
+            if "embedding_min_cosine" in settings and (
+                type(settings["embedding_min_cosine"]) not in (int, float)
+                or not np.isfinite(settings["embedding_min_cosine"])
+                or not -1.0 < settings["embedding_min_cosine"] <= 1.0
+            ):
+                raise ValueError("embedding_min_cosine must lie in (-1, 1]")
+            if "afv_cut_min_cosine" in settings and (
+                type(settings["afv_cut_min_cosine"]) not in (int, float)
+                or not np.isfinite(settings["afv_cut_min_cosine"])
+                or not -1.0 <= settings["afv_cut_min_cosine"] <= 1.0
+            ):
+                raise ValueError("afv_cut_min_cosine must lie in [-1, 1]")
             for key in ("maxiter", "fiber_limit", "pair_limit"):
                 if key in settings and (type(settings[key]) is not int or settings[key] < 1):
                     raise ValueError(f"{key} must be a positive integer")
-            if "pair_weight" in settings and (
-                type(settings["pair_weight"]) not in (int, float)
-                or not np.isfinite(settings["pair_weight"])
-                or settings["pair_weight"] < 0
-            ):
-                raise ValueError("pair_weight must be finite and nonnegative")
+            for key in ("pair_weight", "phase_pair_weight", "embedding_pair_weight"):
+                if key in settings and (
+                    type(settings[key]) not in (int, float) or not np.isfinite(settings[key]) or settings[key] < 0
+                ):
+                    raise ValueError(f"{key} must be finite and nonnegative")
             if "device" in settings and (not isinstance(settings["device"], str) or not settings["device"]):
                 raise ValueError("device must be a nonempty string")
         declared_frame = frame(data["frame"])
@@ -251,24 +286,41 @@ def load_dataset(path):
         if not data.get("cache"):
             prediction = data["prediction"]
             encoding = prediction["normal_encoding"]
-            if encoding not in ("hemisphere_xy", "signed_xyz"):
+            if encoding not in ("hemisphere_xy", "signed_xyz", "winding_phase"):
                 raise ValueError("unsupported normal encoding")
             positive(prediction["density_scale"], "density_scale")
             positive(prediction["material_weight"], "material_weight")
             positive(prediction["background_weight"], "background_weight")
+            if "surface_scale" in prediction:
+                positive(prediction["surface_scale"], "surface_scale")
             if not np.isfinite(prediction["surface_threshold"]):
                 raise ValueError("surface threshold must be finite")
-            required = {"ct", "surface", "nx", "ny", "density"} | ({"nz"} if encoding == "signed_xyz" else set())
-            if required - data["sources"].keys():
-                raise ValueError("missing required observation source")
+            if encoding != "winding_phase" and (set(data.get("constraints", {})) & winding_constraint_keys):
+                raise ValueError("winding-model constraint settings require prediction.normal_encoding='winding_phase'")
             orientation = data["orientation"]
-            if orientation["mode"] == "radial":
-                centerline = orientation["centerline"]
-                if frame(centerline["frame"]) != declared_frame:
-                    raise ValueError("centerline/world frames differ")
-                _path(centerline, path.parent)
-            elif orientation["mode"] != "provided" or encoding != "signed_xyz":
-                raise ValueError("unsigned normals require an explicit radial orientation prior")
+            if encoding == "winding_phase":
+                has_tiles = "winding_tiles" in data["sources"]
+                has_volume = {"surface", "nx", "ny", "nz", "phase"} <= data["sources"].keys()
+                if "ct" not in data["sources"] or (not has_tiles and not has_volume):
+                    raise ValueError("missing required observation source")
+                if orientation["mode"] not in ("tile_sync", "radial", "provided"):
+                    raise ValueError("unsupported orientation for winding_phase")
+                if orientation["mode"] == "radial" or "centerline" in orientation:
+                    centerline = orientation["centerline"]
+                    if frame(centerline["frame"]) != declared_frame:
+                        raise ValueError("centerline/world frames differ")
+                    _path(centerline, path.parent)
+            else:
+                required = {"ct", "surface", "nx", "ny", "density"} | ({"nz"} if encoding == "signed_xyz" else set())
+                if required - data["sources"].keys():
+                    raise ValueError("missing required observation source")
+                if orientation["mode"] == "radial":
+                    centerline = orientation["centerline"]
+                    if frame(centerline["frame"]) != declared_frame:
+                        raise ValueError("centerline/world frames differ")
+                    _path(centerline, path.parent)
+                elif orientation["mode"] != "provided" or encoding != "signed_xyz":
+                    raise ValueError("unsigned normals require an explicit radial orientation prior")
         else:
             cache = data["cache"]
             if set(cache) != {"target", "weights", "fixed", "metadata"} or any(
@@ -277,18 +329,26 @@ def load_dataset(path):
                 raise ValueError("cache requires target/weights/fixed/metadata with SHA-256 identities")
             if "orientation" in data:
                 orientation = data["orientation"]
-                if orientation["mode"] == "radial":
+                if orientation["mode"] == "radial" or (
+                    orientation["mode"] == "tile_sync" and "centerline" in orientation
+                ):
                     centerline = orientation["centerline"]
                     if frame(centerline["frame"]) != declared_frame:
                         raise ValueError("centerline/world frames differ")
                     _path(centerline, path.parent)
-                elif orientation["mode"] != "provided":
+                elif orientation["mode"] not in ("provided", "tile_sync"):
                     raise ValueError("unsupported orientation")
-        for source in data.get("sources", {}).values():
+        for source_name, source in data.get("sources", {}).items():
             if frame(source["frame"]) != declared_frame:
                 raise ValueError("source/world frames differ")
-            xyz(source["origin_xyz"], "source origin")
-            xyz(source["spacing_xyz"], "source spacing", positive=True)
+            if source_name == "winding_tiles":
+                if "origin_xyz" in source:
+                    xyz(source["origin_xyz"], "source origin")
+                if "spacing_xyz" in source:
+                    xyz(source["spacing_xyz"], "source spacing", positive=True)
+            else:
+                xyz(source["origin_xyz"], "source origin")
+                xyz(source["spacing_xyz"], "source spacing", positive=True)
             _path(source, path.parent)
         for group in ("artifacts", "cache"):
             for artifact in data.get(group, {}).values():

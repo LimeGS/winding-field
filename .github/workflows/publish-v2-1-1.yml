@@ -1,0 +1,32 @@
+name: Publish v2.1.1
+on:
+  push:
+    branches: ['publish/v2.1.1-9e43c8a']
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'LimeGS/winding-field' && github.actor == 'LimeGS'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: LimeGS/winding-field
+      TARGET: 9e43c8aa52cfa3de7ffc286a347410e8f36366eb
+    steps:
+      - name: Publish v2.1.1 at the verified main commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$REPO/branches/main" --jq .commit.sha)" = "$TARGET"
+          test "$(gh api "repos/$REPO/git/matching-refs/tags/v2.1.1" --jq length)" = 0
+          gh release create v2.1.1 --repo "$REPO" --target "$TARGET" --title v2.1.1 --notes-file - <<'NOTES'
+          ## Winding-surface observations
+          
+          - The core wheel now includes `winding_surface_observations` for winding-field-cli. It synchronizes signs across overlapping tiles, builds short-range phase and intra-sheet embedding constraints, and filters AFV edges at suspected sheet jumps.
+          - Dataset configuration accepts `winding_phase` inputs. The repository includes `tools/export_winding_surface_tiles.py` to export tiles.
+          
+          Changes in #48. [Full comparison](https://github.com/LimeGS/winding-field/compare/v2.1.0...v2.1.1)
+          NOTES
+          test "$(gh api "repos/$REPO/git/ref/tags/v2.1.1" --jq .object.sha)" = "$TARGET"
+          gh release view v2.1.1 --repo "$REPO" --json url,isDraft,isPrerelease

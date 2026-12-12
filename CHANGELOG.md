@@ -3,6 +3,15 @@
 Notable changes to `winding-field`. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow the GitHub releases.
 
+## [2.1.1] - 2026-12-12
+
+### Added
+- Ship `winding_surface_observations` in the core wheel for use by winding-field-cli (#48).
+  It synchronizes tile signs, builds short-range phase and intra-sheet embedding constraints,
+  and filters AFV edges at suspected sheet jumps.
+- Support `winding_phase` datasets and export winding-surface tiles with
+  `tools/export_winding_surface_tiles.py`.
+
 ## [2.1.0] - 2026-12-09
 
 ### Added

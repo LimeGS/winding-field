@@ -7,7 +7,7 @@ physical-acceptance claim.
 
 ## Run from the repository root
 
-The evaluator needs Python 3.11/3.12, NumPy, SciPy and tifffile. For an evaluation-
+The evaluator needs Python 3.11 through 3.14, NumPy, SciPy and tifffile. For an evaluation-
 only environment, `python -m pip install numpy scipy tifffile` is sufficient;
 installing the winding library and its Torch dependency is unnecessary.
 

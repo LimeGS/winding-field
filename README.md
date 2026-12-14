@@ -3,7 +3,7 @@
 [![Audit](https://github.com/LimeGS/winding-field/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/LimeGS/winding-field/actions/workflows/ci.yml)
 [![Lean numerical contracts](https://github.com/LimeGS/winding-field/actions/workflows/lean-pilot.yml/badge.svg?branch=main&event=push)](https://github.com/LimeGS/winding-field/actions/workflows/lean-pilot.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Python 3.11–3.12](https://img.shields.io/badge/python-3.11%E2%80%933.12-blue)](pyproject.toml)
+[![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-blue)](pyproject.toml)
 [![Release](https://img.shields.io/github/v/release/LimeGS/winding-field?include_prereleases)](https://github.com/LimeGS/winding-field/releases)
 
 **Estimate the layer coordinate of a rolled papyrus scroll.**
@@ -41,7 +41,7 @@ The end-to-end command line (from CT to meshes and flattened CT) lives in
 
 ## Quick start
 
-Python 3.11 or 3.12 on Linux or macOS (CUDA optional).
+Python 3.11 through 3.14 on Linux or macOS (CUDA optional).
 
 ```bash
 git clone https://github.com/LimeGS/winding-field.git

@@ -12,7 +12,7 @@ ruff format --check . && ruff check . && mypy
 python -m pytest -q --cov=src --cov-report=term-missing
 ```
 
-The Audit workflow runs the Python suite on 3.11 and 3.12 with CPU PyTorch.
+The Audit workflow runs the Python suite on 3.11 through 3.14 with CPU PyTorch.
 Keep synthetic tests runnable on a CPU and independent of live services.
 Some kernel tests also exercise CUDA when it is available. The `test` extra
 includes Zarr. Use the `data` extra for a runtime installation with Zarr and

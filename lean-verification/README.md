@@ -77,7 +77,7 @@ The end-to-end precision benchmark compares the production runner against an ind
 
 ## Run from the repository root
 
-Install the core test dependencies for this checkout (Python 3.11 or 3.12)
+Install the core test dependencies for this checkout (Python 3.11 through 3.14)
 and make `lake` available through [Elan](https://github.com/leanprover/elan).
 Elan selects Lean 4.19.0 from [lean-toolchain](lean-toolchain). The proof
 project uses Lean's standard library.
@@ -418,7 +418,7 @@ or a later revision containing it include the Lean project and Python checker.
 The published [`v2.0.0b1` release](https://github.com/LimeGS/winding-field/releases/tag/v2.0.0b1)
 predates this feature. From a checkout that includes it, build both formats
 with `python -m build` (the `dev` extra provides `build`). In a fresh Python
-3.11 or 3.12 environment, install the resulting `.whl` or `.tar.gz` by path.
+3.11 through 3.14 environment, install the resulting `.whl` or `.tar.gz` by path.
 
 To install directly from the GitHub merge commit in that environment, run:
 
